@@ -66,7 +66,7 @@
    - `doc.*` & `file.*`: `doc.write`, `doc.add` (append), `doc.read`, `doc.exists`, `doc.delete` with multiple arguments and `\n` newline support
 6. **Hardware-Accelerated 2D GUI Engine**:
    - `cicekli.window(width, height, title)` powered by Cairo and X11 with double buffering; live HTML5 Canvas preview on the web.
-7. **Flexible Loops**:
+7. **Flexible Loops**
    - Python-style: `for (item in list) { ... };`
    - C-style: `for (i = 0; i < 10; i = i + 1) { ... };`
    - While loop: `while (condition) { ... };`
