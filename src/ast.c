@@ -99,18 +99,20 @@ Expr* make_assign_expr(const char* name, TokenType op, Expr* value, int line) {
     return e;
 }
 
-Expr* make_member_assign_expr(Expr* object, const char* member, Expr* value, int line) {
+Expr* make_member_assign_expr(Expr* object, const char* member, TokenType op, Expr* value, int line) {
     Expr* e = alloc_expr(EXPR_MEMBER_ASSIGN, line);
     e->as.member_assign.object = object;
     e->as.member_assign.member = strdup(member);
+    e->as.member_assign.op = op;
     e->as.member_assign.value = value;
     return e;
 }
 
-Expr* make_index_assign_expr(Expr* object, Expr* index, Expr* value, int line) {
+Expr* make_index_assign_expr(Expr* object, Expr* index, TokenType op, Expr* value, int line) {
     Expr* e = alloc_expr(EXPR_INDEX_ASSIGN, line);
     e->as.index_assign.object = object;
     e->as.index_assign.index = index;
+    e->as.index_assign.op = op;
     e->as.index_assign.value = value;
     return e;
 }

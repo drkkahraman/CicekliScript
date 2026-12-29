@@ -369,11 +369,11 @@ static Expr* parse_assignment(Parser* parser) {
         } else if (expr->type == EXPR_MEMBER) {
             Expr* obj = expr->as.member.object;
             char* member = expr->as.member.member;
-            return make_member_assign_expr(obj, member, value, line);
+            return make_member_assign_expr(obj, member, op, value, line);
         } else if (expr->type == EXPR_INDEX) {
             Expr* obj = expr->as.index.object;
             Expr* idx = expr->as.index.index;
-            return make_index_assign_expr(obj, idx, value, line);
+            return make_index_assign_expr(obj, idx, op, value, line);
         }
 
         error_at(parser, &parser->previous, "Geçersiz atama hedefi!");

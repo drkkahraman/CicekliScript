@@ -1584,6 +1584,55 @@ Environment* init_global_environment(void) {
     return env;
 }
 
+// Applies a compound assignment operator (+=, -=, *=, /=) to current and rhs.
+static Value apply_compound_assign(TokenType op, Value current, Value val, int line, bool* had_error) {
+    if (op == TOKEN_PLUS_EQUAL) {
+        if (is_number(current) && is_number(val)) {
+            return make_number(as_number(current) + as_number(val));
+        }
+        if (is_string(current) || is_string(val)) {
+            char* sl = value_to_string(current);
+            char* sr = value_to_string(val);
+            size_t len_l = strlen(sl);
+            size_t len_r = strlen(sr);
+            char* res = (char*)malloc(len_l + len_r + 1);
+            memcpy(res, sl, len_l);
+            memcpy(res + len_l, sr, len_r);
+            res[len_l + len_r] = '\0';
+            free(sl);
+            free(sr);
+            return make_obj((Obj*)take_string(res, len_l + len_r));
+        }
+        if (is_list(current) && is_list(val)) {
+            gc_push_root(current);
+            gc_push_root(val);
+            ObjList* l1 = as_list(current);
+            ObjList* l2 = as_list(val);
+            ObjList* res = new_list();
+            for (size_t i = 0; i < l1->count; i++) list_append(res, l1->items[i]);
+            for (size_t i = 0; i < l2->count; i++) list_append(res, l2->items[i]);
+            gc_pop_roots(2);
+            return make_obj((Obj*)res);
+        }
+    } else if (op == TOKEN_MINUS_EQUAL && is_number(current) && is_number(val)) {
+        return make_number(as_number(current) - as_number(val));
+    } else if (op == TOKEN_STAR_EQUAL && is_number(current) && is_number(val)) {
+        return make_number(as_number(current) * as_number(val));
+    } else if (op == TOKEN_SLASH_EQUAL && is_number(current) && is_number(val)) {
+        if (as_number(val) == 0.0) {
+            runtime_error(line, "Sıfıra bölme hatası!");
+            *had_error = true;
+            return make_null();
+        }
+        return make_number(as_number(current) / as_number(val));
+    }
+
+    runtime_error(line, "Geçersiz bileşik atama işlemi (%s) türler: '%s' ve '%s'!",
+                  token_type_name(op), value_type_name(current), value_type_name(val));
+    *had_error = true;
+    return make_null();
+}
+
 Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
     if (!expr || *had_error) return make_null();
 
@@ -2056,34 +2105,8 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
                     *had_error = true;
                     return make_null();
                 }
-                if (expr->as.assign.op == TOKEN_PLUS_EQUAL) {
-                    if (is_number(current) && is_number(val)) {
-                        val = make_number(as_number(current) + as_number(val));
-                    } else if (is_string(current) || is_string(val)) {
-                        char* sl = value_to_string(current);
-                        char* sr = value_to_string(val);
-                        size_t len_l = strlen(sl);
-                        size_t len_r = strlen(sr);
-                        char* res = (char*)malloc(len_l + len_r + 1);
-                        memcpy(res, sl, len_l);
-                        memcpy(res + len_l, sr, len_r);
-                        res[len_l + len_r] = '\0';
-                        free(sl);
-                        free(sr);
-                        val = make_obj((Obj*)take_string(res, len_l + len_r));
-                    }
-                } else if (expr->as.assign.op == TOKEN_MINUS_EQUAL && is_number(current) && is_number(val)) {
-                    val = make_number(as_number(current) - as_number(val));
-                } else if (expr->as.assign.op == TOKEN_STAR_EQUAL && is_number(current) && is_number(val)) {
-                    val = make_number(as_number(current) * as_number(val));
-                } else if (expr->as.assign.op == TOKEN_SLASH_EQUAL && is_number(current) && is_number(val)) {
-                    if (as_number(val) == 0.0) {
-                        runtime_error(expr->line, "Sıfıra bölme hatası!");
-                        *had_error = true;
-                        return make_null();
-                    }
-                    val = make_number(as_number(current) / as_number(val));
-                }
+                val = apply_compound_assign(expr->as.assign.op, current, val, expr->line, had_error);
+                if (*had_error) return make_null();
             }
 
             env_set(env, expr->as.assign.name, val);
@@ -2096,14 +2119,33 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
             gc_push_root(obj);
 
             Value val = eval_expression(expr->as.member_assign.value, env, had_error);
-            gc_pop_roots(1);
-            if (*had_error) return make_null();
+            if (*had_error) {
+                gc_pop_roots(1);
+                return make_null();
+            }
 
             if (is_map(obj)) {
-                map_set(as_map(obj), expr->as.member_assign.member, val);
+                ObjMap* map = as_map(obj);
+                if (expr->as.member_assign.op != TOKEN_EQUAL) {
+                    Value current;
+                    if (!map_get(map, expr->as.member_assign.member, &current)) {
+                        gc_pop_roots(1);
+                        runtime_error(expr->line, "Haritada '%s' özelliği bulunamadı!", expr->as.member_assign.member);
+                        *had_error = true;
+                        return make_null();
+                    }
+                    val = apply_compound_assign(expr->as.member_assign.op, current, val, expr->line, had_error);
+                    if (*had_error) {
+                        gc_pop_roots(1);
+                        return make_null();
+                    }
+                }
+                map_set(map, expr->as.member_assign.member, val);
+                gc_pop_roots(1);
                 return val;
             }
 
+            gc_pop_roots(1);
             runtime_error(expr->line, "'%s' türünün alanına atama yapılamaz!", value_type_name(obj));
             *had_error = true;
             return make_null();
@@ -2115,36 +2157,77 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
             gc_push_root(obj);
 
             Value idx = eval_expression(expr->as.index_assign.index, env, had_error);
+            if (*had_error) {
+                gc_pop_roots(1);
+                return make_null();
+            }
             gc_push_root(idx);
 
             Value val = eval_expression(expr->as.index_assign.value, env, had_error);
-            gc_pop_roots(2);
-            if (*had_error) return make_null();
+            if (*had_error) {
+                gc_pop_roots(2);
+                return make_null();
+            }
 
             if (is_list(obj)) {
                 if (!is_number(idx)) {
+                    gc_pop_roots(2);
                     runtime_error(expr->line, "Liste indeksi sayı olmalıdır!");
                     *had_error = true;
                     return make_null();
                 }
-                if (!list_set(as_list(obj), (int64_t)as_number(idx), val)) {
+                int64_t index = (int64_t)as_number(idx);
+                if (expr->as.index_assign.op != TOKEN_EQUAL) {
+                    Value current;
+                    if (!list_get(as_list(obj), index, &current)) {
+                        gc_pop_roots(2);
+                        runtime_error(expr->line, "Liste indeksi aralık dışı!");
+                        *had_error = true;
+                        return make_null();
+                    }
+                    val = apply_compound_assign(expr->as.index_assign.op, current, val, expr->line, had_error);
+                    if (*had_error) {
+                        gc_pop_roots(2);
+                        return make_null();
+                    }
+                }
+                if (!list_set(as_list(obj), index, val)) {
+                    gc_pop_roots(2);
                     runtime_error(expr->line, "Liste indeksi aralık dışı!");
                     *had_error = true;
                     return make_null();
                 }
+                gc_pop_roots(2);
                 return val;
             }
 
             if (is_map(obj)) {
                 if (!is_string(idx)) {
+                    gc_pop_roots(2);
                     runtime_error(expr->line, "Harita indeksi metin olmalıdır!");
                     *had_error = true;
                     return make_null();
                 }
+                if (expr->as.index_assign.op != TOKEN_EQUAL) {
+                    Value current;
+                    if (!map_get(as_map(obj), as_string(idx)->chars, &current)) {
+                        gc_pop_roots(2);
+                        runtime_error(expr->line, "Haritada '%s' anahtarı bulunamadı!", as_string(idx)->chars);
+                        *had_error = true;
+                        return make_null();
+                    }
+                    val = apply_compound_assign(expr->as.index_assign.op, current, val, expr->line, had_error);
+                    if (*had_error) {
+                        gc_pop_roots(2);
+                        return make_null();
+                    }
+                }
                 map_set(as_map(obj), as_string(idx)->chars, val);
+                gc_pop_roots(2);
                 return val;
             }
 
+            gc_pop_roots(2);
             runtime_error(expr->line, "'%s' türüne indeks ataması yapılamaz!", value_type_name(obj));
             *had_error = true;
             return make_null();

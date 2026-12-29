@@ -73,11 +73,13 @@ struct Expr {
         struct {
             Expr* object;
             char* member;
+            TokenType op;
             Expr* value;
         } member_assign;
         struct {
             Expr* object;
             Expr* index;
+            TokenType op;
             Expr* value;
         } index_assign;
         struct {
@@ -162,8 +164,8 @@ Expr* make_index_expr(Expr* object, Expr* index, int line);
 Expr* make_list_expr(Expr** elements, size_t count, int line);
 Expr* make_map_expr(AstMapEntry* entries, size_t count, int line);
 Expr* make_assign_expr(const char* name, TokenType op, Expr* value, int line);
-Expr* make_member_assign_expr(Expr* object, const char* member, Expr* value, int line);
-Expr* make_index_assign_expr(Expr* object, Expr* index, Expr* value, int line);
+Expr* make_member_assign_expr(Expr* object, const char* member, TokenType op, Expr* value, int line);
+Expr* make_index_assign_expr(Expr* object, Expr* index, TokenType op, Expr* value, int line);
 Expr* make_function_expr(char** params, size_t arity, Stmt* body, int line);
 
 // Statement constructors

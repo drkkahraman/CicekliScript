@@ -593,6 +593,21 @@ All examples are located in the `examples/` directory:
 
 ---
 
+## Tests
+
+Build and run the automated test suite with:
+
+```bash
+make test
+```
+
+This executes `tests/run_tests.sh`, which runs:
+- `tests/test_core.ccl`: Core language and standard library test suite
+- An inline `-c` execution check (`./bin/cicekliscript -c 'ccl.println(2 + 3);'`)
+- `examples/04_fibonacci.ccl` output verification
+
+---
+
 ## License
 
 This project is licensed under the MIT License. See the  [LICENSE](LICENSE) for details.

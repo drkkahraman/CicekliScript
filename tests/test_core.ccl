@@ -33,6 +33,39 @@ x -= 3;
 assert_eq(x, 12, "compound -=");
 x *= 2;
 assert_eq(x, 24, "compound *=");
+x /= 4;
+assert_eq(x, 6, "compound /=");
+
+// Member & index compound assignments
+c_obj = {"x": 10, "s": "merhaba"};
+c_obj.x += 5;
+assert_eq(c_obj.x, 15, "member compound +=");
+c_obj.x -= 3;
+assert_eq(c_obj.x, 12, "member compound -=");
+c_obj.x *= 2;
+assert_eq(c_obj.x, 24, "member compound *=");
+c_obj.x /= 6;
+assert_eq(c_obj.x, 4, "member compound /=");
+c_obj.s += "!";
+assert_eq(c_obj.s, "merhaba!", "member compound string +=");
+c_obj["x"] += 10;
+assert_eq(c_obj["x"], 14, "map index compound +=");
+c_obj["x"] -= 4;
+assert_eq(c_obj["x"], 10, "map index compound -=");
+
+c_arr = [10, 20, 30];
+c_arr[0] += 5;
+assert_eq(c_arr[0], 15, "list index compound +=");
+c_arr[1] -= 5;
+assert_eq(c_arr[1], 15, "list index compound -=");
+c_arr[2] *= 2;
+assert_eq(c_arr[2], 60, "list index compound *=");
+c_arr[-1] /= 3;
+assert_eq(c_arr[2], 20, "list negative index compound /=");
+
+c_nested = {"nums": [2, 4]};
+c_nested.nums[1] += 6;
+assert_eq(c_nested.nums[1], 10, "nested member+index compound +=");
 
 assert_true(5 > 3 and 2 < 4, "logical and");
 assert_true(5 < 3 or 2 == 2, "logical or");
