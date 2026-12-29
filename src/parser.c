@@ -512,8 +512,12 @@ static Stmt* parse_for_statement(Parser* parser) {
         // Lookahead to see if next is 'in'
         Lexer lookahead = parser->lexer;
         Token next_tok = lexer_next_token(&lookahead);
+        TokenType next_type = next_tok.type;
+        if (next_tok.string_value) {
+            free(next_tok.string_value);
+        }
 
-        if (next_tok.type == TOKEN_IN) {
+        if (next_type == TOKEN_IN) {
             advance(parser); // consume identifier
             char var_buf[256];
             size_t len = var_token.length < 255 ? var_token.length : 255;
@@ -566,7 +570,11 @@ Stmt* parse_statement(Parser* parser) {
     if (check(parser, TOKEN_CICEKLI_DEFFUNCTION) || check(parser, TOKEN_DEF)) {
         Lexer lookahead = parser->lexer;
         Token next_tok = lexer_next_token(&lookahead);
-        if (next_tok.type == TOKEN_IDENTIFIER) {
+        TokenType next_type = next_tok.type;
+        if (next_tok.string_value) {
+            free(next_tok.string_value);
+        }
+        if (next_type == TOKEN_IDENTIFIER) {
             advance(parser); // consume cicekli.deffunction / def
             return parse_function_statement(parser);
         }

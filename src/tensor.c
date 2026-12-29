@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
 #ifdef USE_CUDA
 #include "gpu_cuda.h"
@@ -33,17 +34,33 @@ ObjTensor* new_tensor(int rows, int cols, TensorDevice device) {
     if (rows <= 0) rows = 1;
     if (cols <= 0) cols = 1;
 
+    size_t total = (size_t)rows * (size_t)cols;
+    if (total > (size_t)INT_MAX) {
+        fprintf(stderr, "CicekliScript Tensor Hatası: Tensor boyutu (%d x %d) taşma sınırını aşıyor, [1, 1] olarak sınırlandırıldı.\n",
+                rows, cols);
+        rows = 1;
+        cols = 1;
+        total = 1;
+    }
+
     ObjTensor* t = (ObjTensor*)gc_allocate(sizeof(ObjTensor), OBJ_TENSOR);
     t->rows = rows;
     t->cols = cols;
-    t->total_elements = rows * cols;
+    t->total_elements = (int)total;
     t->device = device;
-    t->data = (float*)calloc(t->total_elements, sizeof(float));
+    t->data = (float*)calloc(total, sizeof(float));
+    if (!t->data) {
+        fprintf(stderr, "CicekliScript Bellek Hatası: Tensor için bellek ayrılamadı!\n");
+        exit(1);
+    }
     t->cuda_data = NULL;
 
     if (device == DEVICE_CUDA) {
         if (gpu_cuda_is_available()) {
-            t->cuda_data = gpu_cuda_alloc(t->total_elements);
+            t->cuda_data = gpu_cuda_alloc(total);
+            if (!t->cuda_data) {
+                t->device = DEVICE_CPU;
+            }
         } else {
             // Fallback to CPU if CUDA requested but not available
             t->device = DEVICE_CPU;
@@ -147,46 +164,61 @@ Value native_tensor_create(Value self, size_t argc, Value* args, int line) {
     if (is_list(args[0])) {
         ObjList* outer = as_list(args[0]);
         if (outer->count > 0 && is_list(outer->items[0])) {
-            rows = (int)outer->count;
-            cols = (int)as_list(outer->items[0])->count;
+            rows = (outer->count <= (size_t)INT_MAX) ? (int)outer->count : INT_MAX;
+            size_t first_cols = as_list(outer->items[0])->count;
+            cols = (first_cols <= (size_t)INT_MAX) ? (int)first_cols : INT_MAX;
             ObjTensor* t = new_tensor(rows, cols, dev);
-            float* host = (float*)malloc(rows * cols * sizeof(float));
+            size_t total = (size_t)t->total_elements;
+            float* host = (float*)calloc(total, sizeof(float));
+            if (!host) {
+                fprintf(stderr, "CicekliScript Bellek Hatası: Tensor oluşturulamadı!\n");
+                exit(1);
+            }
 
-            for (int r = 0; r < rows; r++) {
-                if (is_list(outer->items[r])) {
-                    ObjList* inner = as_list(outer->items[r]);
-                    for (int c = 0; c < cols; c++) {
-                        float v = 0.0f;
-                        if (c < (int)inner->count && is_number(inner->items[c])) {
-                            v = (float)as_number(inner->items[c]);
-                        }
-                        host[r * cols + c] = v;
+            int copy_rows = ((int)outer->count < t->rows) ? (int)outer->count : t->rows;
+            for (int r = 0; r < copy_rows; r++) {
+                if (!is_list(outer->items[r])) {
+                    continue; // Non-list row elements stay zero-initialized
+                }
+                ObjList* inner = as_list(outer->items[r]);
+                int copy_cols = ((int)inner->count < t->cols) ? (int)inner->count : t->cols;
+                for (int c = 0; c < copy_cols; c++) {
+                    if (is_number(inner->items[c])) {
+                        host[(size_t)r * (size_t)t->cols + (size_t)c] = (float)as_number(inner->items[c]);
                     }
                 }
             }
-            if (dev == DEVICE_CUDA && t->cuda_data) {
-                gpu_cuda_memcpy_h2d(t->cuda_data, host, rows * cols);
+            if (t->device == DEVICE_CUDA && t->cuda_data) {
+                gpu_cuda_memcpy_h2d(t->cuda_data, host, total);
             } else {
-                memcpy(t->data, host, rows * cols * sizeof(float));
+                memcpy(t->data, host, total * sizeof(float));
             }
             free(host);
             return make_obj((Obj*)t);
         } else {
             // Flat list: [1, 2, 3, 4]
-            int count = (int)outer->count;
-            if (rows * cols != count) {
+            size_t count = outer->count;
+            if (rows <= 0 || cols <= 0 || (size_t)rows * (size_t)cols != count) {
                 rows = 1;
-                cols = count;
+                cols = (count <= (size_t)INT_MAX) ? (int)count : INT_MAX;
             }
             ObjTensor* t = new_tensor(rows, cols, dev);
-            float* host = (float*)malloc(count * sizeof(float));
-            for (int i = 0; i < count; i++) {
-                host[i] = is_number(outer->items[i]) ? (float)as_number(outer->items[i]) : 0.0f;
+            size_t total = (size_t)t->total_elements;
+            float* host = (float*)calloc(total, sizeof(float));
+            if (!host) {
+                fprintf(stderr, "CicekliScript Bellek Hatası: Tensor oluşturulamadı!\n");
+                exit(1);
             }
-            if (dev == DEVICE_CUDA && t->cuda_data) {
-                gpu_cuda_memcpy_h2d(t->cuda_data, host, count);
+            size_t copy_count = (count < total) ? count : total;
+            for (size_t i = 0; i < copy_count; i++) {
+                if (is_number(outer->items[i])) {
+                    host[i] = (float)as_number(outer->items[i]);
+                }
+            }
+            if (t->device == DEVICE_CUDA && t->cuda_data) {
+                gpu_cuda_memcpy_h2d(t->cuda_data, host, total);
             } else {
-                memcpy(t->data, host, count * sizeof(float));
+                memcpy(t->data, host, total * sizeof(float));
             }
             free(host);
             return make_obj((Obj*)t);
@@ -225,17 +257,21 @@ Value native_tensor_randn(Value self, size_t argc, Value* args, int line) {
     }
 
     ObjTensor* t = new_tensor(rows, cols, dev);
-    int total = rows * cols;
+    size_t total = (size_t)t->total_elements;
     float* host = (float*)malloc(total * sizeof(float));
+    if (!host) {
+        fprintf(stderr, "CicekliScript Bellek Hatası: Tensor oluşturulamadı!\n");
+        exit(1);
+    }
 
     // Box-Muller standard normal distribution
-    for (int i = 0; i < total; i++) {
+    for (size_t i = 0; i < total; i++) {
         float u1 = ((float)rand() + 1.0f) / ((float)RAND_MAX + 2.0f);
         float u2 = ((float)rand() + 1.0f) / ((float)RAND_MAX + 2.0f);
         host[i] = sqrtf(-2.0f * logf(u1)) * cosf(2.0f * 3.14159265f * u2);
     }
 
-    if (dev == DEVICE_CUDA && t->cuda_data) {
+    if (t->device == DEVICE_CUDA && t->cuda_data) {
         gpu_cuda_memcpy_h2d(t->cuda_data, host, total);
     } else {
         memcpy(t->data, host, total * sizeof(float));
@@ -271,8 +307,8 @@ Value native_tensor_ones(Value self, size_t argc, Value* args, int line) {
         if (strcmp(as_string(args[2])->chars, "cuda") == 0) dev = DEVICE_CUDA;
     }
     ObjTensor* t = new_tensor(rows, cols, dev);
-    int total = rows * cols;
-    if (dev == DEVICE_CUDA && t->cuda_data) {
+    int total = t->total_elements;
+    if (t->device == DEVICE_CUDA && t->cuda_data) {
         gpu_cuda_fill(t->cuda_data, 1.0f, total);
     } else {
         for (int i = 0; i < total; i++) t->data[i] = 1.0f;
@@ -418,111 +454,125 @@ static Value method_tensor_matmul(Value self, size_t argc, Value* args, int line
 }
 
 // Element-wise arithmetic
-static Value method_tensor_add(Value self, size_t argc, Value* args, int line) {
-    (void)line;
+typedef enum {
+    TENSOR_OP_ADD,
+    TENSOR_OP_SUB,
+    TENSOR_OP_MUL
+} TensorBinaryOp;
+
+static const char* tensor_op_symbol(TensorBinaryOp op) {
+    switch (op) {
+        case TENSOR_OP_ADD: return "+";
+        case TENSOR_OP_SUB: return "-";
+        case TENSOR_OP_MUL: return "*";
+    }
+    return "?";
+}
+
+static Value tensor_binary_op(Value self, size_t argc, Value* args, int line, TensorBinaryOp op) {
     if (!is_tensor(self) || argc < 1) return make_null();
     ObjTensor* A = (ObjTensor*)self.as.obj;
 
     if (is_number(args[0])) {
         float s = (float)as_number(args[0]);
+        if (A->device == DEVICE_CUDA && (!gpu_cuda_is_available() || A->cuda_data == NULL)) {
+            fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): CUDA tensor verisi geçersiz (cuda_data == NULL) veya GPU kullanılamıyor!\n",
+                    line);
+            return make_null();
+        }
+
         ObjTensor* C = new_tensor(A->rows, A->cols, A->device);
+        if (A->device == DEVICE_CUDA) {
+            if (C->device != DEVICE_CUDA || C->cuda_data == NULL) {
+                fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): CUDA sonuç tensorü için GPU belleği ayrılamadı!\n",
+                        line);
+                return make_null();
+            }
+            if (op == TENSOR_OP_MUL) {
+                gpu_cuda_scale(A->cuda_data, s, C->cuda_data, A->total_elements);
+                return make_obj((Obj*)C);
+            }
+        }
+
         tensor_sync_to_host(A);
-        for (int i = 0; i < A->total_elements; i++) C->data[i] = A->data[i] + s;
-        if (A->device == DEVICE_CUDA && gpu_cuda_is_available()) {
-            gpu_cuda_memcpy_h2d(C->cuda_data, C->data, A->total_elements);
+        for (int i = 0; i < A->total_elements; i++) {
+            float a = A->data[i];
+            if (op == TENSOR_OP_ADD) C->data[i] = a + s;
+            else if (op == TENSOR_OP_SUB) C->data[i] = a - s;
+            else C->data[i] = a * s;
+        }
+        if (A->device == DEVICE_CUDA) {
+            gpu_cuda_memcpy_h2d(C->cuda_data, C->data, (size_t)A->total_elements);
         }
         return make_obj((Obj*)C);
     }
 
-    if (!is_tensor(args[0])) return make_null();
-    ObjTensor* B = (ObjTensor*)args[0].as.obj;
-
-    if (A->total_elements != B->total_elements) {
-        fprintf(stderr, "Tensor boyut uyuşmazlığı: [%d, %d] + [%d, %d]\n", A->rows, A->cols, B->rows, B->cols);
+    if (!is_tensor(args[0])) {
+        fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): Tensor '%s' işlemi sayı veya tensor bekler!\n",
+                line, tensor_op_symbol(op));
         return make_null();
     }
 
-    TensorDevice dev = (A->device == DEVICE_CUDA || B->device == DEVICE_CUDA) ? DEVICE_CUDA : DEVICE_CPU;
-    ObjTensor* C = new_tensor(A->rows, A->cols, dev);
+    ObjTensor* B = (ObjTensor*)args[0].as.obj;
 
-    if (dev == DEVICE_CUDA && gpu_cuda_is_available()) {
-        float* d_A = A->cuda_data ? A->cuda_data : C->cuda_data;
-        float* d_B = B->cuda_data ? B->cuda_data : C->cuda_data;
-        gpu_cuda_add(d_A, d_B, C->cuda_data, A->total_elements);
-    } else {
-        tensor_sync_to_host(A);
-        tensor_sync_to_host(B);
-        for (int i = 0; i < A->total_elements; i++) C->data[i] = A->data[i] + B->data[i];
+    if (A->rows != B->rows || A->cols != B->cols) {
+        fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): Tensor boyut uyuşmazlığı: [%d, %d] %s [%d, %d]\n",
+                line, A->rows, A->cols, tensor_op_symbol(op), B->rows, B->cols);
+        return make_null();
+    }
+
+    if (A->device != B->device) {
+        fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): Tensor cihaz uyuşmazlığı: (%s) %s (%s) aynı cihazda olmalıdır!\n",
+                line,
+                A->device == DEVICE_CUDA ? "cuda" : "cpu",
+                tensor_op_symbol(op),
+                B->device == DEVICE_CUDA ? "cuda" : "cpu");
+        return make_null();
+    }
+
+    if (A->device == DEVICE_CUDA) {
+        if (!gpu_cuda_is_available() || A->cuda_data == NULL || B->cuda_data == NULL) {
+            fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): CUDA tensor verisi geçersiz (cuda_data == NULL) veya GPU kullanılamıyor!\n",
+                    line);
+            return make_null();
+        }
+        ObjTensor* C = new_tensor(A->rows, A->cols, DEVICE_CUDA);
+        if (C->device != DEVICE_CUDA || C->cuda_data == NULL) {
+            fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): CUDA sonuç tensorü için GPU belleği ayrılamadı!\n",
+                    line);
+            return make_null();
+        }
+        if (op == TENSOR_OP_ADD) {
+            gpu_cuda_add(A->cuda_data, B->cuda_data, C->cuda_data, A->total_elements);
+        } else if (op == TENSOR_OP_SUB) {
+            gpu_cuda_sub(A->cuda_data, B->cuda_data, C->cuda_data, A->total_elements);
+        } else {
+            gpu_cuda_mul(A->cuda_data, B->cuda_data, C->cuda_data, A->total_elements);
+        }
+        return make_obj((Obj*)C);
+    }
+
+    ObjTensor* C = new_tensor(A->rows, A->cols, DEVICE_CPU);
+    for (int i = 0; i < A->total_elements; i++) {
+        float a = A->data[i];
+        float b = B->data[i];
+        if (op == TENSOR_OP_ADD) C->data[i] = a + b;
+        else if (op == TENSOR_OP_SUB) C->data[i] = a - b;
+        else C->data[i] = a * b;
     }
     return make_obj((Obj*)C);
+}
+
+static Value method_tensor_add(Value self, size_t argc, Value* args, int line) {
+    return tensor_binary_op(self, argc, args, line, TENSOR_OP_ADD);
 }
 
 static Value method_tensor_sub(Value self, size_t argc, Value* args, int line) {
-    (void)line;
-    if (!is_tensor(self) || argc < 1) return make_null();
-    ObjTensor* A = (ObjTensor*)self.as.obj;
-
-    if (is_number(args[0])) {
-        float s = (float)as_number(args[0]);
-        ObjTensor* C = new_tensor(A->rows, A->cols, A->device);
-        tensor_sync_to_host(A);
-        for (int i = 0; i < A->total_elements; i++) C->data[i] = A->data[i] - s;
-        if (A->device == DEVICE_CUDA && gpu_cuda_is_available()) {
-            gpu_cuda_memcpy_h2d(C->cuda_data, C->data, A->total_elements);
-        }
-        return make_obj((Obj*)C);
-    }
-
-    if (!is_tensor(args[0])) return make_null();
-    ObjTensor* B = (ObjTensor*)args[0].as.obj;
-    if (A->total_elements != B->total_elements) return make_null();
-
-    TensorDevice dev = (A->device == DEVICE_CUDA || B->device == DEVICE_CUDA) ? DEVICE_CUDA : DEVICE_CPU;
-    ObjTensor* C = new_tensor(A->rows, A->cols, dev);
-
-    if (dev == DEVICE_CUDA && gpu_cuda_is_available()) {
-        gpu_cuda_sub(A->cuda_data, B->cuda_data, C->cuda_data, A->total_elements);
-    } else {
-        tensor_sync_to_host(A);
-        tensor_sync_to_host(B);
-        for (int i = 0; i < A->total_elements; i++) C->data[i] = A->data[i] - B->data[i];
-    }
-    return make_obj((Obj*)C);
+    return tensor_binary_op(self, argc, args, line, TENSOR_OP_SUB);
 }
 
 static Value method_tensor_mul(Value self, size_t argc, Value* args, int line) {
-    (void)line;
-    if (!is_tensor(self) || argc < 1) return make_null();
-    ObjTensor* A = (ObjTensor*)self.as.obj;
-
-    // Scalar multiply
-    if (is_number(args[0])) {
-        float s = (float)as_number(args[0]);
-        ObjTensor* C = new_tensor(A->rows, A->cols, A->device);
-        if (A->device == DEVICE_CUDA && gpu_cuda_is_available()) {
-            gpu_cuda_scale(A->cuda_data, s, C->cuda_data, A->total_elements);
-        } else {
-            tensor_sync_to_host(A);
-            for (int i = 0; i < A->total_elements; i++) C->data[i] = A->data[i] * s;
-        }
-        return make_obj((Obj*)C);
-    }
-
-    if (is_tensor(args[0])) {
-        ObjTensor* B = (ObjTensor*)args[0].as.obj;
-        if (A->total_elements != B->total_elements) return make_null();
-        TensorDevice dev = (A->device == DEVICE_CUDA || B->device == DEVICE_CUDA) ? DEVICE_CUDA : DEVICE_CPU;
-        ObjTensor* C = new_tensor(A->rows, A->cols, dev);
-        if (dev == DEVICE_CUDA && gpu_cuda_is_available()) {
-            gpu_cuda_mul(A->cuda_data, B->cuda_data, C->cuda_data, A->total_elements);
-        } else {
-            tensor_sync_to_host(A);
-            tensor_sync_to_host(B);
-            for (int i = 0; i < A->total_elements; i++) C->data[i] = A->data[i] * B->data[i];
-        }
-        return make_obj((Obj*)C);
-    }
-    return make_null();
+    return tensor_binary_op(self, argc, args, line, TENSOR_OP_MUL);
 }
 
 static Value method_tensor_relu(Value self, size_t argc, Value* args, int line) {

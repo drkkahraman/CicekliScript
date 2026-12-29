@@ -352,4 +352,41 @@ assert_eq(m_ns.keys().len(), 2, "m.keys() alongside cicekli.keys");
 s_ns = "x,y,z";
 assert_eq(s_ns.split(",").len(), 3, "s.split() alongside cicekli.split");
 
+// 14. int() and float() string parsing & invalid input handling
+assert_eq(int("42"), 42, "int valid string");
+assert_eq(float("3.5"), 3.5, "float valid string");
+assert_eq(int("abc"), null, "int invalid string returns null");
+assert_eq(float("bad"), null, "float invalid string returns null");
+
+// 15. math.random() range & repeated calls
+rand_prev = math.random();
+assert_eq(ccl.type(rand_prev), "number", "math.random() type");
+assert_true(rand_prev >= 0 and rand_prev <= 1, "math.random() in [0, 1]");
+rand_varied = false;
+for (ri = 0; ri < 10; ri = ri + 1) {
+    rand_val = math.random();
+    assert_eq(ccl.type(rand_val), "number", "math.random() loop type");
+    assert_true(rand_val >= 0 and rand_val <= 1, "math.random() loop in [0, 1]");
+    if (rand_val != rand_prev) {
+        rand_varied = true;
+    };
+};
+assert_true(rand_varied, "math.random() produces varied values");
+
+// 16. Tensor ragged input normalization & shape mismatch
+t_ragged = ccl.tensor([[1, 2], 42]);
+tl_ragged = t_ragged.tolist();
+assert_eq(tl_ragged.len(), 2, "ragged tensor tolist rows");
+assert_eq(tl_ragged[0].len(), 2, "ragged tensor tolist row 0 len");
+assert_eq(tl_ragged[0][0], 1, "ragged tensor tolist [0][0]");
+assert_eq(tl_ragged[0][1], 2, "ragged tensor tolist [0][1]");
+assert_eq(tl_ragged[1].len(), 2, "ragged tensor tolist row 1 len");
+assert_eq(tl_ragged[1][0], 0, "ragged tensor tolist [1][0]");
+assert_eq(tl_ragged[1][1], 0, "ragged tensor tolist [1][1]");
+assert_eq(ccl.str(tl_ragged), "[[1, 2], [0, 0]]", "ragged tensor tolist str");
+
+t_2x3 = ccl.tensor([[1, 2, 3], [4, 5, 6]]);
+t_3x2 = ccl.tensor([[1, 2], [3, 4], [5, 6]]);
+assert_eq(t_2x3.add(t_3x2), null, "tensor add shape mismatch returns null");
+
 ccl.println("CORE TESTS PASSED:", passed, "assertions");

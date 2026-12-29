@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #undef TokenType
 #else
 #include <dlfcn.h>
+#include <sys/stat.h>
 #endif
 
 static void runtime_error(int line, const char* format, ...) {
@@ -173,14 +175,32 @@ static Value native_range(Value self, size_t arg_count, Value* args, int line) {
         return make_null();
     }
 
+    if ((step > 0 && start < end && start + step == start) ||
+        (step < 0 && start > end && start + step == start)) {
+        runtime_error(line, "range() adımı başlangıç değerini ilerletmek için çok küçük!");
+        return make_null();
+    }
+
     ObjList* list = new_list();
     if (step > 0) {
-        for (double i = start; i < end; i += step) {
+        for (double i = start; i < end; ) {
             list_append(list, make_number(i));
+            double next = i + step;
+            if (next == i) {
+                runtime_error(line, "range() adım değeri kayan nokta hassasiyeti nedeniyle ilerleyemiyor!");
+                return make_null();
+            }
+            i = next;
         }
     } else {
-        for (double i = start; i > end; i += step) {
+        for (double i = start; i > end; ) {
             list_append(list, make_number(i));
+            double next = i + step;
+            if (next == i) {
+                runtime_error(line, "range() adım değeri kayan nokta hassasiyeti nedeniyle ilerleyemiyor!");
+                return make_null();
+            }
+            i = next;
         }
     }
     return make_obj((Obj*)list);
@@ -404,6 +424,22 @@ static Value native_str(Value self, size_t arg_count, Value* args, int line) {
     return make_obj((Obj*)str_obj);
 }
 
+static bool parse_number_string(const char* s, double* out) {
+    char* endptr = NULL;
+    double val = strtod(s, &endptr);
+    if (endptr == s) {
+        return false;
+    }
+    while (*endptr != '\0' && isspace((unsigned char)*endptr)) {
+        endptr++;
+    }
+    if (*endptr != '\0') {
+        return false;
+    }
+    *out = val;
+    return true;
+}
+
 static Value native_int(Value self, size_t arg_count, Value* args, int line) {
     (void)self;
     if (arg_count != 1) {
@@ -415,7 +451,12 @@ static Value native_int(Value self, size_t arg_count, Value* args, int line) {
         return make_number(floor(as_number(v)));
     }
     if (is_string(v)) {
-        return make_number(floor(strtod(as_string(v)->chars, NULL)));
+        double val = 0.0;
+        if (!parse_number_string(as_string(v)->chars, &val)) {
+            runtime_error(line, "int(): '%s' geçerli bir sayı değil!", as_string(v)->chars);
+            return make_null();
+        }
+        return make_number(floor(val));
     }
     if (is_bool(v)) {
         return make_number(as_bool(v) ? 1.0 : 0.0);
@@ -435,7 +476,12 @@ static Value native_float(Value self, size_t arg_count, Value* args, int line) {
         return v;
     }
     if (is_string(v)) {
-        return make_number(strtod(as_string(v)->chars, NULL));
+        double val = 0.0;
+        if (!parse_number_string(as_string(v)->chars, &val)) {
+            runtime_error(line, "float(): '%s' geçerli bir sayı değil!", as_string(v)->chars);
+            return make_null();
+        }
+        return make_number(val);
     }
     if (is_bool(v)) {
         return make_number(as_bool(v) ? 1.0 : 0.0);
@@ -651,18 +697,18 @@ static Value native_max(Value self, size_t argc, Value* args, int line) {
 
 static Value native_random(Value self, size_t argc, Value* args, int line) {
     (void)self; (void)line;
-    static unsigned long long last_ms = 0;
-    unsigned long long now_ms = 0;
+    static bool seeded = false;
+    if (!seeded) {
+        unsigned long long now_ms = 0;
 #ifdef _WIN32
-    now_ms = (unsigned long long)GetTickCount64();
+        now_ms = (unsigned long long)GetTickCount64();
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    now_ms = (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)(ts.tv_nsec / 1000000ULL);
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        now_ms = (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)(ts.tv_nsec / 1000000ULL);
 #endif
-    if (now_ms != last_ms) {
         srand((unsigned int)now_ms);
-        last_ms = now_ms;
+        seeded = true;
     }
     if (argc == 0) {
         return make_number((double)rand() / ((double)RAND_MAX + 1.0));
@@ -692,14 +738,18 @@ static Value native_read_file(Value self, size_t argc, Value* args, int line) {
 
     fseek(f, 0L, SEEK_END);
     long size = ftell(f);
+    if (size < 0) {
+        fclose(f);
+        return make_null();
+    }
     rewind(f);
 
-    char* buffer = (char*)malloc(size + 1);
+    char* buffer = (char*)malloc((size_t)size + 1);
     if (!buffer) {
         fclose(f);
         return make_null();
     }
-    size_t read_bytes = fread(buffer, sizeof(char), size, f);
+    size_t read_bytes = fread(buffer, sizeof(char), (size_t)size, f);
     buffer[read_bytes] = '\0';
     fclose(f);
 
@@ -1314,6 +1364,50 @@ static int resolve_lib_path(const char* path, char* out, size_t out_sz) {
     return 0;
 }
 
+#define MAX_IMPORT_STACK 64
+typedef struct {
+    char path[512];
+#ifndef _WIN32
+    bool has_id;
+    dev_t dev;
+    ino_t ino;
+#endif
+} ImportStackEntry;
+
+static ImportStackEntry g_importing_stack[MAX_IMPORT_STACK];
+static int g_importing_depth = 0;
+
+static ImportStackEntry make_import_entry(const char* resolved) {
+    ImportStackEntry entry;
+#ifdef _WIN32
+    if (!_fullpath(entry.path, resolved, sizeof(entry.path))) {
+        snprintf(entry.path, sizeof(entry.path), "%s", resolved);
+    }
+#else
+    snprintf(entry.path, sizeof(entry.path), "%s", resolved);
+    struct stat st;
+    if (stat(resolved, &st) == 0) {
+        entry.has_id = true;
+        entry.dev = st.st_dev;
+        entry.ino = st.st_ino;
+    } else {
+        entry.has_id = false;
+        entry.dev = 0;
+        entry.ino = 0;
+    }
+#endif
+    return entry;
+}
+
+static bool import_entry_matches(const ImportStackEntry* a, const ImportStackEntry* b) {
+#ifndef _WIN32
+    if (a->has_id && b->has_id) {
+        return a->dev == b->dev && a->ino == b->ino;
+    }
+#endif
+    return strcmp(a->path, b->path) == 0;
+}
+
 static Value native_import(Value self, size_t argc, Value* args, int line) {
     (void)self;
     if (argc < 1 || !is_string(args[0])) {
@@ -1327,25 +1421,43 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
         return make_bool(false);
     }
 
+    ImportStackEntry current_entry = make_import_entry(resolved);
+    for (int i = 0; i < g_importing_depth; i++) {
+        if (import_entry_matches(&g_importing_stack[i], &current_entry)) {
+            runtime_error(line, "import: döngüsel (circular) import tespit edildi: '%s'", resolved);
+            return make_bool(false);
+        }
+    }
+    if (g_importing_depth >= MAX_IMPORT_STACK) {
+        runtime_error(line, "import: maksimum import derinliği (%d) aşıldı: '%s'", MAX_IMPORT_STACK, resolved);
+        return make_bool(false);
+    }
+    g_importing_stack[g_importing_depth++] = current_entry;
+
     size_t rlen = strlen(resolved);
     if (rlen > 3 && strcmp(resolved + rlen - 3, ".so") == 0) {
 #ifndef _WIN32
         void* handle = dlopen(resolved, RTLD_LAZY);
         if (!handle) {
             runtime_error(line, "import: '%s' C kütüphanesi yüklenemedi: %s", resolved, dlerror());
+            g_importing_depth--;
             return make_bool(false);
         }
         typedef void (*InitFn)(CCLRegisterFn);
         InitFn init_fn = (InitFn)dlsym(handle, "ccl_init");
         if (!init_fn) {
+            dlclose(handle);
             runtime_error(line, "import: '%s' içinde 'ccl_init' bulunamadı!", resolved);
+            g_importing_depth--;
             return make_bool(false);
         }
         g_plugin_target_env = g_active_env ? g_active_env : init_global_environment();
         init_fn(ccl_register_bridge);
+        g_importing_depth--;
         return make_bool(true);
 #else
         runtime_error(line, "import: .so kütüphaneleri Windows'ta desteklenmiyor!");
+        g_importing_depth--;
         return make_bool(false);
 #endif
     }
@@ -1353,18 +1465,27 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
     FILE* f = fopen(resolved, "rb");
     if (!f) {
         runtime_error(line, "import: '%s' dosyası açılamadı!", resolved);
+        g_importing_depth--;
         return make_bool(false);
     }
     fseek(f, 0L, SEEK_END);
     long size = ftell(f);
-    rewind(f);
-
-    char* buffer = (char*)malloc(size + 1);
-    if (!buffer) {
+    if (size < 0) {
         fclose(f);
+        runtime_error(line, "import: '%s' dosya boyutu okunamadı!", resolved);
+        g_importing_depth--;
         return make_bool(false);
     }
-    size_t read_bytes = fread(buffer, sizeof(char), size, f);
+    rewind(f);
+
+    char* buffer = (char*)malloc((size_t)size + 1);
+    if (!buffer) {
+        fclose(f);
+        runtime_error(line, "import: '%s' için bellek ayrılamadı!", resolved);
+        g_importing_depth--;
+        return make_bool(false);
+    }
+    size_t read_bytes = fread(buffer, sizeof(char), (size_t)size, f);
     buffer[read_bytes] = '\0';
     fclose(f);
 
@@ -1376,6 +1497,7 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
     if (parser.had_error) {
         free(stmts);
         free(buffer);
+        g_importing_depth--;
         return make_bool(false);
     }
 
@@ -1409,6 +1531,7 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
 
     free(stmts);
     free(buffer);
+    g_importing_depth--;
 
     return make_bool(res.type != RES_ERROR);
 }

@@ -378,25 +378,26 @@ static void dap_send_stopped_event(const char* reason, int line) {
 
 static char* dap_read_message(void) {
     char header[256];
-    size_t content_length = 0;
+    long content_length = 0;
 
     for (;;) {
         if (!fgets(header, sizeof(header), stdin)) return NULL;
         if (strncmp(header, "Content-Length:", 15) == 0) {
-            content_length = (size_t)atoi(header + 15);
+            content_length = strtol(header + 15, NULL, 10);
         } else if (strcmp(header, "\r\n") == 0 || strcmp(header, "\n") == 0) {
             break;
         }
     }
 
-    if (content_length == 0) return NULL;
+    if (content_length <= 0 || content_length > 10 * 1024 * 1024) return NULL;
 
-    char* content = (char*)malloc(content_length + 1);
+    size_t target_len = (size_t)content_length;
+    char* content = (char*)malloc(target_len + 1);
     if (!content) return NULL;
 
     size_t total_read = 0;
-    while (total_read < content_length) {
-        size_t n = fread(content + total_read, 1, content_length - total_read, stdin);
+    while (total_read < target_len) {
+        size_t n = fread(content + total_read, 1, target_len - total_read, stdin);
         if (n == 0) break;
         total_read += n;
     }
@@ -654,12 +655,28 @@ int debugger_run_dap(void) {
 
     FILE* f = fopen(program_path, "rb");
     if (!f) return 1;
-    fseek(f, 0L, SEEK_END);
+    if (fseek(f, 0L, SEEK_END) != 0) {
+        fclose(f);
+        return 1;
+    }
     long size = ftell(f);
+    if (size < 0) {
+        fclose(f);
+        return 1;
+    }
     rewind(f);
-    char* src = (char*)malloc(size + 1);
-    fread(src, 1, size, f);
-    src[size] = '\0';
+    char* src = (char*)malloc((size_t)size + 1);
+    if (!src) {
+        fclose(f);
+        return 1;
+    }
+    size_t bytes_read = fread(src, 1, (size_t)size, f);
+    if (bytes_read != (size_t)size) {
+        free(src);
+        fclose(f);
+        return 1;
+    }
+    src[bytes_read] = '\0';
     fclose(f);
 
     debugger_set_source(program_path, src);
@@ -888,6 +905,14 @@ void debugger_on_statement(Stmt* stmt, Environment* env) {
                     }
                 } else {
                     printf("Unknown variable or syntax error in expression: '%s'\n", expr_str);
+                }
+                if (parser.current.string_value) {
+                    free(parser.current.string_value);
+                    parser.current.string_value = NULL;
+                }
+                if (parser.previous.string_value) {
+                    free(parser.previous.string_value);
+                    parser.previous.string_value = NULL;
                 }
             }
         } else if (strcmp(cmd, "bt") == 0 || strcmp(cmd, "backtrace") == 0 || strcmp(cmd, "stack") == 0) {

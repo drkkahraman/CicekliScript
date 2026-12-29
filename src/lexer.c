@@ -147,12 +147,12 @@ static Token scan_string(Lexer* lexer, char quote) {
 }
 
 static Token scan_number(Lexer* lexer, const char* start) {
-    while (isdigit(peek(lexer))) {
+    while (isdigit((unsigned char)peek(lexer))) {
         advance(lexer);
     }
-    if (peek(lexer) == '.' && isdigit(peek_next(lexer))) {
+    if (peek(lexer) == '.' && isdigit((unsigned char)peek_next(lexer))) {
         advance(lexer); // consume '.'
-        while (isdigit(peek(lexer))) {
+        while (isdigit((unsigned char)peek(lexer))) {
             advance(lexer);
         }
     }
@@ -213,27 +213,27 @@ static TokenType identifier_type(const char* start, size_t length) {
 static Token scan_identifier_or_keyword(Lexer* lexer, const char* start) {
     // Check for cicekli.deffunction, ccl.deffunction, cicekliscript.deffunction, mete.deffunction
     if (strncmp(start, "ccl.deffunction", 15) == 0 &&
-        !isalnum(start[15]) && start[15] != '_') {
+        !isalnum((unsigned char)start[15]) && start[15] != '_') {
         lexer->current = start + 15;
         return make_token(lexer, TOKEN_CICEKLI_DEFFUNCTION, start);
     }
     if (strncmp(start, "cicekli.deffunction", 19) == 0 &&
-        !isalnum(start[19]) && start[19] != '_') {
+        !isalnum((unsigned char)start[19]) && start[19] != '_') {
         lexer->current = start + 19;
         return make_token(lexer, TOKEN_CICEKLI_DEFFUNCTION, start);
     }
     if (strncmp(start, "cicekliscript.deffunction", 25) == 0 &&
-        !isalnum(start[25]) && start[25] != '_') {
+        !isalnum((unsigned char)start[25]) && start[25] != '_') {
         lexer->current = start + 25;
         return make_token(lexer, TOKEN_CICEKLI_DEFFUNCTION, start);
     }
     if (strncmp(start, "mete.deffunction", 16) == 0 &&
-        !isalnum(start[16]) && start[16] != '_') {
+        !isalnum((unsigned char)start[16]) && start[16] != '_') {
         lexer->current = start + 16;
         return make_token(lexer, TOKEN_CICEKLI_DEFFUNCTION, start);
     }
 
-    while (isalnum(peek(lexer)) || peek(lexer) == '_') {
+    while (isalnum((unsigned char)peek(lexer)) || peek(lexer) == '_') {
         advance(lexer);
     }
 
@@ -243,7 +243,7 @@ static Token scan_identifier_or_keyword(Lexer* lexer, const char* start) {
          (len == 13 && memcmp(start, "cicekliscript", 13) == 0) ||
          (len == 4 && memcmp(start, "mete", 4) == 0)) && peek(lexer) == '.') {
         if (strncmp(lexer->current, ".deffunction", 12) == 0 &&
-            !isalnum(lexer->current[12]) && lexer->current[12] != '_') {
+            !isalnum((unsigned char)lexer->current[12]) && lexer->current[12] != '_') {
             lexer->current += 12;
             return make_token(lexer, TOKEN_CICEKLI_DEFFUNCTION, start);
         }
@@ -263,11 +263,11 @@ Token lexer_next_token(Lexer* lexer) {
     const char* start = lexer->current;
     char c = advance(lexer);
 
-    if (isalpha(c) || c == '_') {
+    if (isalpha((unsigned char)c) || c == '_') {
         return scan_identifier_or_keyword(lexer, start);
     }
 
-    if (isdigit(c)) {
+    if (isdigit((unsigned char)c)) {
         return scan_number(lexer, start);
     }
 

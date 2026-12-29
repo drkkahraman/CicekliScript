@@ -2,8 +2,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "gui.h"
 #include "gc.h"
+#include "debug.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <strings.h>
 #include <math.h>
@@ -281,7 +283,38 @@ static Display* open_display_fallback(void) {
 }
 #endif
 
+static void gui_runtime_error(int line, const char* format, ...) {
+    char err_buf[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(err_buf, sizeof(err_buf), format, args);
+    va_end(args);
+
+    if (debugger_is_dap()) {
+        char full[1200];
+        snprintf(full, sizeof(full), "CicekliScript Çalışma Zamanı Hatası (Satır %d): %s\n", line, err_buf);
+        debugger_dap_output("stderr", full);
+        return;
+    }
+    fprintf(stderr, "CicekliScript Çalışma Zamanı Hatası (Satır %d): %s\n", line, err_buf);
+}
+
+static bool gui_require_numbers(size_t argc, Value* args, size_t count, int line, const char* fn_name) {
+    if (argc < count) return false;
+    for (size_t i = 0; i < count; i++) {
+        if (!is_number(args[i])) {
+            gui_runtime_error(line, "%s() argüman %zu için sayı bekler!", fn_name, i + 1);
+            return false;
+        }
+    }
+    return true;
+}
+
 GuiWindow* new_gui_window(int width, int height, const char* title) {
+    if (width <= 0 || height <= 0) {
+        gui_runtime_error(-1, "cicekli.window(genislik, yukseklik) pozitif boyutlar bekler!");
+        return NULL;
+    }
     bool is_headless = gui_headless_mode();
 #ifndef NO_X11
     Display* d = NULL;
@@ -856,11 +889,15 @@ Value native_mete_window(Value self, size_t argc, Value* args, int line) {
 
     if (argc >= 2) {
         if (!is_number(args[0]) || !is_number(args[1])) {
-            fprintf(stderr, "CicekliScript Hatası (Satır %d): cicekli.window(genislik, yukseklik) sayı bekler!\n", line);
+            gui_runtime_error(line, "cicekli.window(genislik, yukseklik) sayı bekler!");
             return make_null();
         }
         width = (int)as_number(args[0]);
         height = (int)as_number(args[1]);
+    }
+    if (width <= 0 || height <= 0) {
+        gui_runtime_error(line, "cicekli.window(genislik, yukseklik) pozitif boyutlar bekler!");
+        return make_null();
     }
     if (argc >= 3 && is_string(args[2])) {
         title = as_string(args[2])->chars;
@@ -934,11 +971,11 @@ static Value native_win_text(Value self, size_t argc, Value* args, int line) {
 }
 
 static Value native_win_rect(Value self, size_t argc, Value* args, int line) {
-    (void)line;
     if (!is_window(self)) return make_null();
     GuiWindow* win = (GuiWindow*)self.as.obj;
 
     if (argc < 4) return self;
+    if (!gui_require_numbers(argc, args, 4, line, "rect")) return make_null();
     double x = as_number(args[0]);
     double y = as_number(args[1]);
     double w = as_number(args[2]);
@@ -954,11 +991,11 @@ static Value native_win_rect(Value self, size_t argc, Value* args, int line) {
 }
 
 static Value native_win_circle(Value self, size_t argc, Value* args, int line) {
-    (void)line;
     if (!is_window(self)) return make_null();
     GuiWindow* win = (GuiWindow*)self.as.obj;
 
     if (argc < 3) return self;
+    if (!gui_require_numbers(argc, args, 3, line, "circle")) return make_null();
     double x = as_number(args[0]);
     double y = as_number(args[1]);
     double radius = as_number(args[2]);
@@ -973,11 +1010,11 @@ static Value native_win_circle(Value self, size_t argc, Value* args, int line) {
 }
 
 static Value native_win_line(Value self, size_t argc, Value* args, int line) {
-    (void)line;
     if (!is_window(self)) return make_null();
     GuiWindow* win = (GuiWindow*)self.as.obj;
 
     if (argc < 4) return self;
+    if (!gui_require_numbers(argc, args, 4, line, "line")) return make_null();
     double x1 = as_number(args[0]);
     double y1 = as_number(args[1]);
     double x2 = as_number(args[2]);
