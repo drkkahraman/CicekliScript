@@ -125,6 +125,7 @@ ObjMap* new_map(void) {
     map->entries = NULL;
     map->count = 0;
     map->capacity = 0;
+    map->is_namespace = false;
     return map;
 }
 

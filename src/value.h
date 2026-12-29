@@ -71,6 +71,7 @@ typedef struct {
     MapEntry* entries;
     size_t count;
     size_t capacity;
+    bool is_namespace;
 } ObjMap;
 
 // Function object

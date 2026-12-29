@@ -335,4 +335,21 @@ assert_eq(o_edge3.cols, 1, "ones(-2,-3) clamped cols");
 assert_eq(o_edge3.elements, 1, "ones(-2,-3) elements");
 assert_eq(o_edge3.sum(), 1, "ones(-2,-3) sum");
 
+// 13. Namespace function calls (cicekli.<fn>) vs bound map/string methods
+ns_parts = cicekli.split("a,b", ",");
+assert_eq(ns_parts.len(), 2, "cicekli.split len");
+assert_eq(ns_parts[0], "a", "cicekli.split [0]");
+assert_eq(ns_parts[1], "b", "cicekli.split [1]");
+assert_eq(cicekli.trim("  hi  "), "hi", "cicekli.trim");
+assert_eq(cicekli.to_upper("abc"), "ABC", "cicekli.to_upper");
+ns_keys = cicekli.keys({"a": 1});
+assert_eq(ns_keys.len(), 1, "cicekli.keys len");
+assert_eq(ns_keys[0], "a", "cicekli.keys [0]");
+assert_eq(cicekli.len("hello"), 5, "cicekli.len");
+
+m_ns = {"a": 1, "b": 2};
+assert_eq(m_ns.keys().len(), 2, "m.keys() alongside cicekli.keys");
+s_ns = "x,y,z";
+assert_eq(s_ns.split(",").len(), 3, "s.split() alongside cicekli.split");
+
 ccl.println("CORE TESTS PASSED:", passed, "assertions");

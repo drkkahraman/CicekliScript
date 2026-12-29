@@ -1442,16 +1442,19 @@ Environment* init_global_environment(void) {
     Environment* env = new_environment(NULL);
 
     ObjMap* cicekli = new_map();
+    cicekli->is_namespace = true;
     map_set(cicekli, "versiyon", make_obj((Obj*)copy_string("1.2.0")));
     map_set(cicekli, "version", make_obj((Obj*)copy_string("1.2.0")));
     map_set(cicekli, "dil", make_obj((Obj*)copy_string("CicekliScript")));
     map_set(cicekli, "lang", make_obj((Obj*)copy_string("CicekliScript")));
 
     ObjMap* math_map = new_map();
+    math_map->is_namespace = true;
     map_set(math_map, "pi", make_number(3.14159265358979323846));
     map_set(math_map, "e", make_number(2.71828182845904523536));
 
     ObjMap* file_map = new_map();
+    file_map->is_namespace = true;
 
     // Standard I/O & Core
     define_native(env, cicekli, "println", native_println, -1);
@@ -1483,6 +1486,7 @@ Environment* init_global_environment(void) {
     define_native(env, cicekli, "ones", native_tensor_ones, -1);
 
     ObjMap* cuda_map = new_map();
+    cuda_map->is_namespace = true;
     env_define(env, "cuda", make_obj((Obj*)cuda_map));
     map_set(cicekli, "cuda", make_obj((Obj*)cuda_map));
 
@@ -1543,6 +1547,7 @@ Environment* init_global_environment(void) {
 
     // doc module (doc.write, doc.add, doc.delete, doc.read, doc.exists)
     ObjMap* doc_map = new_map();
+    doc_map->is_namespace = true;
     map_set(doc_map, "write", make_obj((Obj*)new_native("write", native_write_file, -1)));
     map_set(doc_map, "add", make_obj((Obj*)new_native("add", native_append_file, -1)));
     map_set(doc_map, "delete", make_obj((Obj*)new_native("delete", native_delete_file, 1)));
@@ -1981,13 +1986,15 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
             if (is_map(obj)) {
                 ObjMap* map = as_map(obj);
                 const char* m = expr->as.member.member;
-                if (strcmp(m, "keys") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("keys", native_keys, 0))));
-                if (strcmp(m, "values") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("values", native_values, 0))));
-                if (strcmp(m, "has_key") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("has_key", native_has_key, 1))));
-                if (strcmp(m, "len") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("len", native_len, 0))));
+                if (!map->is_namespace) {
+                    if (strcmp(m, "keys") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("keys", native_keys, 0))));
+                    if (strcmp(m, "values") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("values", native_values, 0))));
+                    if (strcmp(m, "has_key") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("has_key", native_has_key, 1))));
+                    if (strcmp(m, "len") == 0) return make_obj((Obj*)new_bound_method(obj, make_obj((Obj*)new_native("len", native_len, 0))));
+                }
                 Value val;
                 if (map_get(map, m, &val)) {
-                    if (is_native(val) || is_function(val)) {
+                    if (is_function(val)) {
                         return make_obj((Obj*)new_bound_method(obj, val));
                     }
                     return val;
