@@ -1,0 +1,305 @@
+# CicekliScript Core Automated Test Suite
+
+passed = 0;
+
+ccl.deffunction assert_eq(actual, expected, name) {
+    if (actual != expected) {
+        ccl.println("FAIL:", name, "- expected:", expected, "got:", actual);
+        ccl.exit(1);
+    };
+    passed = passed + 1;
+};
+
+ccl.deffunction assert_true(cond, name) {
+    if (!cond) {
+        ccl.println("FAIL:", name, "- expected true");
+        ccl.exit(1);
+    };
+    passed = passed + 1;
+};
+
+// 1. Arithmetic & Operators
+assert_eq(2 + 3 * 4, 14, "arithmetic precedence");
+assert_eq((2 + 3) * 4, 20, "arithmetic parentheses");
+assert_eq(10 - 3 - 2, 5, "arithmetic left-assoc subtraction");
+assert_eq(15 / 3, 5, "arithmetic division");
+assert_eq(17 % 5, 2, "arithmetic modulo");
+assert_eq(-7 + 10, 3, "unary minus");
+
+x = 10;
+x += 5;
+assert_eq(x, 15, "compound +=");
+x -= 3;
+assert_eq(x, 12, "compound -=");
+x *= 2;
+assert_eq(x, 24, "compound *=");
+
+assert_true(5 > 3 and 2 < 4, "logical and");
+assert_true(5 < 3 or 2 == 2, "logical or");
+assert_true(not false, "logical not");
+
+// 2. Strings
+s = "  Merhaba CicekliScript  ";
+trimmed = s.trim();
+assert_eq(trimmed, "Merhaba CicekliScript", "string trim");
+assert_eq(trimmed.len(), 21, "string .len()");
+assert_eq(len("abc"), 3, "len(string)");
+assert_eq("abc" + "def", "abcdef", "string concatenation");
+assert_eq(trimmed.to_upper(), "MERHABA CICEKLISCRIPT", "string to_upper");
+assert_eq(trimmed.to_lower(), "merhaba cicekliscript", "string to_lower");
+assert_eq(trimmed.replace("Cicekli", "Mete"), "Merhaba MeteScript", "string replace");
+assert_true(trimmed.contains("Cicekli"), "string contains");
+assert_true(trimmed.starts_with("Merhaba"), "string starts_with");
+assert_true(trimmed.ends_with("Script"), "string ends_with");
+assert_eq(trimmed.slice(0, 7), "Merhaba", "string slice");
+parts = "a,b,c".split(",");
+assert_eq(parts.len(), 3, "string split len");
+assert_eq(parts[1], "b", "string split item");
+
+// 3. Lists & Negative Indexing
+lst = [10, 20, 30, 40];
+assert_eq(lst[0], 10, "list index 0");
+assert_eq(lst[-1], 40, "list negative index -1");
+assert_eq(lst[-3], 20, "list negative index -3");
+lst[-1] = 99;
+assert_eq(lst[3], 99, "list negative index assignment");
+ccl.append(lst, 50);
+assert_eq(lst.len(), 5, "list append len");
+assert_eq(lst[-1], 50, "list append last");
+popped = ccl.pop(lst);
+assert_eq(popped, 50, "list pop");
+assert_eq(lst.len(), 4, "list len after pop");
+
+nums = [3, 1, 2];
+nums.sort();
+assert_eq(nums[0], 1, "list sort [0]");
+assert_eq(nums[-1], 3, "list sort [-1]");
+nums.reverse();
+assert_eq(nums[0], 3, "list reverse [0]");
+assert_eq(nums.join("-"), "3-2-1", "list join");
+assert_true(nums.contains(2), "list contains");
+assert_eq(nums.index_of(2), 1, "list index_of");
+sliced = nums.slice(1, 3);
+assert_eq(sliced.len(), 2, "list slice len");
+assert_eq(sliced[0], 2, "list slice [0]");
+
+// 3b. arrayList built-in
+al = arrayList(10, 20, 30);
+assert_eq(arrayList.size(al), 3, "arrayList size");
+assert_true(not arrayList.isEmpty(al), "arrayList isEmpty false");
+arrayList.add(al, 40);
+assert_eq(arrayList.get(al, 0), 10, "arrayList.get(0)");
+assert_eq(arrayList.get(al, -1), 40, "arrayList.get(-1)");
+arrayList.set(al, -1, 45);
+assert_eq(arrayList.get(al, 3), 45, "arrayList.set(-1)");
+assert_eq(arrayList.indexOf(al, 20), 1, "arrayList.indexOf");
+removed = arrayList.remove(al);
+assert_eq(removed, 45, "arrayList.remove");
+assert_eq(arrayList.size(al), 3, "arrayList size after remove");
+
+al2 = arrayList.from([7, 8]);
+assert_eq(arrayList.get(al2, 1), 8, "arrayList.from");
+al_empty = arrayList.create();
+assert_true(arrayList.isEmpty(al_empty), "arrayList.create empty");
+al_ccl = ccl.arrayList(1, 2);
+assert_eq(arrayList.size(al_ccl), 2, "ccl.arrayList call");
+
+// 4. Maps
+user = {
+    "name": "ada",
+    "score": 10
+};
+assert_eq(user.name, "ada", "map dot get");
+assert_eq(user["score"], 10, "map bracket get");
+user.score = 25;
+user["active"] = true;
+assert_eq(user.score, 25, "map dot set");
+assert_true(user.has_key("active"), "map has_key");
+assert_eq(user.len(), 3, "map len");
+assert_eq(user.keys().len(), 3, "map keys len");
+assert_eq(user.values().len(), 3, "map values len");
+
+// 5. if / elif / else
+ccl.deffunction classify(n) {
+    if (n < 0) {
+        return "neg";
+    } elif (n == 0) {
+        return "zero";
+    } elif (n < 10) {
+        return "small";
+    } else {
+        return "large";
+    };
+};
+assert_eq(classify(-5), "neg", "if branch");
+assert_eq(classify(0), "zero", "first elif branch");
+assert_eq(classify(7), "small", "second elif branch");
+assert_eq(classify(42), "large", "else branch");
+
+// 6. while
+w_sum = 0;
+w_i = 0;
+while (w_i < 10) {
+    w_i += 1;
+    if (w_i == 3) {
+        continue;
+    };
+    if (w_i == 6) {
+        break;
+    };
+    w_sum += w_i;
+};
+assert_eq(w_sum, 12, "while with continue and break"); // 1+2+4+5 = 12
+
+// 7. for..in
+r_sum = 0;
+for (k in ccl.range(1, 6)) {
+    if (k == 2) {
+        continue;
+    };
+    if (k == 5) {
+        break;
+    };
+    r_sum += k;
+};
+assert_eq(r_sum, 8, "for..in range with continue and break"); // 1+3+4 = 8
+
+chars = "";
+for (ch in "ab") {
+    chars = chars + ch + ".";
+};
+assert_eq(chars, "a.b.", "for..in string");
+
+// 8. C-style for with continue and break
+ccl.deffunction test_c_for() {
+    total = 0;
+    for (i = 0; i < 8; i = i + 1) {
+        if (i == 2 or i == 7) {
+            continue;
+        };
+        if (i == 6) {
+            break;
+        };
+        total += i;
+    };
+    // Test continue on final iteration specifically
+    tail_sum = 0;
+    for (j = 0; j < 4; j = j + 1) {
+        if (j == 3) {
+            continue;
+        };
+        tail_sum += j;
+    };
+    return total * 10 + tail_sum;
+};
+// total = 0+1+3+4+5 = 13; tail_sum = 0+1+2 = 3 => 133
+assert_eq(test_c_for(), 133, "C-style for with continue and break");
+
+// 9. Functions & Closures
+ccl.deffunction make_adder(base) {
+    return ccl.deffunction(delta) {
+        return base + delta;
+    };
+};
+add5 = make_adder(5);
+add10 = make_adder(10);
+assert_eq(add5(3), 8, "closure add5");
+assert_eq(add10(3), 13, "closure add10");
+
+ccl.deffunction make_counter() {
+    count = 0;
+    return ccl.deffunction() {
+        count = count + 1;
+        return count;
+    };
+};
+cnt = make_counter();
+assert_eq(cnt(), 1, "stateful closure 1");
+assert_eq(cnt(), 2, "stateful closure 2");
+
+def mul2(v) {
+    return v * 2;
+};
+assert_eq(mul2(9), 18, "def syntax function");
+
+// 10. Recursion
+ccl.deffunction factorial(n) {
+    if (n <= 1) {
+        return 1;
+    };
+    return n * factorial(n - 1);
+};
+assert_eq(factorial(6), 720, "recursive factorial");
+
+ccl.deffunction fib(n) {
+    if (n <= 1) {
+        return n;
+    };
+    return fib(n - 1) + fib(n - 2);
+};
+assert_eq(fib(10), 55, "recursive fib");
+
+// 11. Self-referential list str(a) (no crash)
+a = [1, 2];
+ccl.append(a, a);
+self_str = ccl.str(a);
+assert_eq(ccl.type(self_str), "string", "self-referential str type");
+assert_true(self_str.len() > 0, "self-referential str non-empty");
+assert_true(self_str.contains("[...]"), "self-referential str cycle marker");
+
+// 12. Tensor ones / zeros edge cases
+z0 = ccl.zeros();
+assert_eq(z0.rows, 1, "zeros() rows");
+assert_eq(z0.cols, 1, "zeros() cols");
+assert_eq(z0.sum(), 0, "zeros() sum");
+
+z1 = ccl.zeros(3);
+assert_eq(z1.rows, 3, "zeros(3) rows");
+assert_eq(z1.cols, 1, "zeros(3) cols");
+assert_eq(z1.elements, 3, "zeros(3) elements");
+assert_eq(z1.sum(), 0, "zeros(3) sum");
+
+z2 = ccl.zeros(2, 3);
+assert_eq(z2.rows, 2, "zeros(2,3) rows");
+assert_eq(z2.cols, 3, "zeros(2,3) cols");
+assert_eq(z2.sum(), 0, "zeros(2,3) sum");
+
+z_edge = ccl.zeros(0, -2);
+assert_eq(z_edge.rows, 1, "zeros(0,-2) clamped rows");
+assert_eq(z_edge.cols, 1, "zeros(0,-2) clamped cols");
+assert_eq(z_edge.sum(), 0, "zeros(0,-2) sum");
+
+o0 = ccl.ones();
+assert_eq(o0.rows, 1, "ones() rows");
+assert_eq(o0.cols, 1, "ones() cols");
+assert_eq(o0.sum(), 1, "ones() sum");
+
+o1 = ccl.ones(4);
+assert_eq(o1.rows, 4, "ones(4) rows");
+assert_eq(o1.cols, 1, "ones(4) cols");
+assert_eq(o1.sum(), 4, "ones(4) sum");
+
+o2 = ccl.ones(2, 3);
+assert_eq(o2.rows, 2, "ones(2,3) rows");
+assert_eq(o2.cols, 3, "ones(2,3) cols");
+assert_eq(o2.sum(), 6, "ones(2,3) sum");
+assert_eq(o2.mean(), 1, "ones(2,3) mean");
+
+o_edge1 = ccl.ones(0, 3);
+assert_eq(o_edge1.rows, 1, "ones(0,3) clamped rows");
+assert_eq(o_edge1.cols, 3, "ones(0,3) cols");
+assert_eq(o_edge1.elements, 3, "ones(0,3) elements");
+assert_eq(o_edge1.sum(), 3, "ones(0,3) sum");
+
+o_edge2 = ccl.ones(3, 0);
+assert_eq(o_edge2.rows, 3, "ones(3,0) rows");
+assert_eq(o_edge2.cols, 1, "ones(3,0) clamped cols");
+assert_eq(o_edge2.sum(), 3, "ones(3,0) sum");
+
+o_edge3 = ccl.ones(-2, -3);
+assert_eq(o_edge3.rows, 1, "ones(-2,-3) clamped rows");
+assert_eq(o_edge3.cols, 1, "ones(-2,-3) clamped cols");
+assert_eq(o_edge3.elements, 1, "ones(-2,-3) elements");
+assert_eq(o_edge3.sum(), 1, "ones(-2,-3) sum");
+
+ccl.println("CORE TESTS PASSED:", passed, "assertions");

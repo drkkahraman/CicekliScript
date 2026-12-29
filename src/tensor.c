@@ -216,6 +216,8 @@ Value native_tensor_randn(Value self, size_t argc, Value* args, int line) {
 
     if (argc >= 1 && is_number(args[0])) rows = (int)as_number(args[0]);
     if (argc >= 2 && is_number(args[1])) cols = (int)as_number(args[1]);
+    if (rows <= 0) rows = 1;
+    if (cols <= 0) cols = 1;
     if (argc >= 3 && is_string(args[2])) {
         if (strcmp(as_string(args[2])->chars, "cuda") == 0 || strcmp(as_string(args[2])->chars, "gpu") == 0) {
             dev = DEVICE_CUDA;
@@ -263,6 +265,8 @@ Value native_tensor_ones(Value self, size_t argc, Value* args, int line) {
     TensorDevice dev = DEVICE_CPU;
     if (argc >= 1 && is_number(args[0])) rows = (int)as_number(args[0]);
     if (argc >= 2 && is_number(args[1])) cols = (int)as_number(args[1]);
+    if (rows <= 0) rows = 1;
+    if (cols <= 0) cols = 1;
     if (argc >= 3 && is_string(args[2])) {
         if (strcmp(as_string(args[2])->chars, "cuda") == 0) dev = DEVICE_CUDA;
     }

@@ -244,7 +244,7 @@ const char* value_type_name(Value v) {
     return "unknown";
 }
 
-char* value_to_string(Value v) {
+static char* value_to_string_depth(Value v, int depth) {
     char buffer[256];
     switch (v.type) {
         case VAL_NULL:
@@ -265,16 +265,17 @@ char* value_to_string(Value v) {
                 case OBJ_STRING:
                     return strdup(as_string(v)->chars);
                 case OBJ_LIST: {
+                    if (depth > 64) return strdup("[...]");
                     ObjList* list = as_list(v);
                     size_t cap = 64;
                     char* out = (char*)malloc(cap);
                     strcpy(out, "[");
                     size_t len = 1;
                     for (size_t i = 0; i < list->count; i++) {
-                        char* s = value_to_string(list->items[i]);
+                        char* s = value_to_string_depth(list->items[i], depth + 1);
                         size_t slen = strlen(s);
-                        if (len + slen + 4 >= cap) {
-                            cap = (len + slen + 4) * 2;
+                        if (len + slen + 6 >= cap) {
+                            cap = (len + slen + 6) * 2;
                             out = (char*)realloc(out, cap);
                         }
                         if (i > 0) {
@@ -296,13 +297,14 @@ char* value_to_string(Value v) {
                     return out;
                 }
                 case OBJ_MAP: {
+                    if (depth > 64) return strdup("{...}");
                     ObjMap* map = as_map(v);
                     size_t cap = 64;
                     char* out = (char*)malloc(cap);
                     strcpy(out, "{");
                     size_t len = 1;
                     for (size_t i = 0; i < map->count; i++) {
-                        char* val_str = value_to_string(map->entries[i].value);
+                        char* val_str = value_to_string_depth(map->entries[i].value, depth + 1);
                         size_t klen = strlen(map->entries[i].key);
                         size_t vlen = strlen(val_str);
                         size_t needed = len + klen + vlen + 10;
@@ -358,6 +360,10 @@ char* value_to_string(Value v) {
         }
     }
     return strdup("<unknown>");
+}
+
+char* value_to_string(Value v) {
+    return value_to_string_depth(v, 0);
 }
 
 void print_value(Value v) {

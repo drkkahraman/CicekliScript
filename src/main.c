@@ -81,7 +81,14 @@ static void run_repl(Environment* env) {
             break;
         }
 
-        strcat(total_input, buffer);
+        size_t cur_len = strlen(total_input);
+        size_t buf_len = strlen(buffer);
+        if (cur_len + buf_len >= sizeof(total_input)) {
+            fprintf(stderr, "CicekliScript Hatası: REPL giriş arabelleği doldu!\n");
+            total_input[0] = '\0';
+            continue;
+        }
+        snprintf(total_input + cur_len, sizeof(total_input) - cur_len, "%s", buffer);
 
         // Check if brackets/braces are balanced
         int braces = 0;
@@ -126,11 +133,14 @@ static void run_repl(Environment* env) {
         }
 
         // If line didn't end with ';', add it automatically in REPL for convenience if it's an expression!
-        if (total_input[len - 1] != ';' && total_input[len - 1] != '}') {
-            strcat(total_input, ";\n");
-        } else {
-            strcat(total_input, "\n");
+        const char* suffix = (total_input[len - 1] != ';' && total_input[len - 1] != '}') ? ";\n" : "\n";
+        size_t suffix_len = strlen(suffix);
+        if (len + suffix_len >= sizeof(total_input)) {
+            fprintf(stderr, "CicekliScript Hatası: REPL giriş arabelleği doldu!\n");
+            total_input[0] = '\0';
+            continue;
         }
+        snprintf(total_input + len, sizeof(total_input) - len, "%s", suffix);
 
         run_source(total_input, env);
         total_input[0] = '\0';

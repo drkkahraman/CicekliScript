@@ -61,6 +61,9 @@ clean:
 	rm -f $(SRC_DIR)/*.o $(TARGET) $(BIN_DIR)/ccl $(BIN_DIR)/cicekli $(BIN_DIR)/metescript
 	@echo "Temizlendi."
 
+test: all
+	./tests/run_tests.sh
+
 install: $(TARGET)
 	install -d $(HOME)/.local/bin
 	install -m 755 $(TARGET) $(HOME)/.local/bin/cicekliscript
