@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <math.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -112,26 +113,60 @@ static LRESULT CALLBACK CicekliWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, L
 }
 #endif
 
-static void json_escape(const char* s, char* out, size_t out_size) {
-    size_t oi = 0;
-    for (size_t i = 0; s && s[i] && oi + 7 < out_size; i++) {
-        unsigned char c = (unsigned char)s[i];
+static char* json_escape_alloc(const char* s) {
+    if (!s) return strdup("");
+    size_t cap = 64;
+    size_t len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        unsigned char c = *p;
+        if (len + 8 >= cap) {
+            if (cap > ((size_t)-1) / 2) {
+                free(out);
+                return NULL;
+            }
+            cap *= 2;
+            char* next = (char*)realloc(out, cap);
+            if (!next) {
+                free(out);
+                return NULL;
+            }
+            out = next;
+        }
         if (c == '"' || c == '\\') {
-            out[oi++] = '\\';
-            out[oi++] = (char)c;
+            out[len++] = '\\';
+            out[len++] = (char)c;
+        } else if (c == '\b') {
+            out[len++] = '\\';
+            out[len++] = 'b';
+        } else if (c == '\f') {
+            out[len++] = '\\';
+            out[len++] = 'f';
         } else if (c == '\n') {
-            out[oi++] = '\\';
-            out[oi++] = 'n';
+            out[len++] = '\\';
+            out[len++] = 'n';
+        } else if (c == '\r') {
+            out[len++] = '\\';
+            out[len++] = 'r';
         } else if (c == '\t') {
-            out[oi++] = '\\';
-            out[oi++] = 't';
+            out[len++] = '\\';
+            out[len++] = 't';
         } else if (c < 0x20) {
-            oi += (size_t)snprintf(out + oi, out_size - oi, "\\u%04x", c);
+            len += (size_t)snprintf(out + len, cap - len, "\\u%04x", c);
         } else {
-            out[oi++] = (char)c;
+            out[len++] = (char)c;
         }
     }
-    out[oi] = '\0';
+    out[len] = '\0';
+    return out;
+}
+
+static double safe_json_num(double v) {
+    if (!isfinite(v)) return 0.0;
+    if (v > 1e9) return 1e9;
+    if (v < -1e9) return -1e9;
+    return v;
 }
 
 static void gui_record_op(GuiWindow* win, const char* op_json) {
@@ -536,9 +571,10 @@ void gui_cleanup(void) {
 static void emit_headless_json(GuiWindow* win) {
     if (!win || !win->ops || win->op_count == 0 || win->emitted) return;
     win->emitted = true;
-    char title_e[512];
-    json_escape(win->title ? win->title : "", title_e, sizeof(title_e));
-    printf("CICEKLI_GUI {\"w\":%d,\"h\":%d,\"title\":\"%s\",\"ops\":[", win->width, win->height, title_e);
+    char* title_e = json_escape_alloc(win->title ? win->title : "");
+    printf("CICEKLI_GUI {\"w\":%d,\"h\":%d,\"title\":\"%s\",\"ops\":[",
+           win->width, win->height, title_e ? title_e : "");
+    free(title_e);
     for (int i = 0; i < win->op_count; i++) {
         printf("%s%s", i > 0 ? "," : "", win->ops[i]);
     }
@@ -721,7 +757,8 @@ void gui_window_color(GuiWindow* win, double r, double g, double b) {
     win->bg_b = b;
 
     char buf[128];
-    snprintf(buf, sizeof(buf), "[\"color\",%.3f,%.3f,%.3f]", r, g, b);
+    snprintf(buf, sizeof(buf), "[\"color\",%.3f,%.3f,%.3f]",
+             safe_json_num(r), safe_json_num(g), safe_json_num(b));
     gui_record_op(win, buf);
 
     if (win->headless) return;
@@ -745,12 +782,20 @@ void gui_window_color(GuiWindow* win, double r, double g, double b) {
 void gui_window_text(GuiWindow* win, const char* text, double r, double g, double b, double size, double x, double y) {
     if (!win || !text) return;
 
-    char et[2048];
-    char buf[2304];
-    json_escape(text, et, sizeof(et));
-    snprintf(buf, sizeof(buf), "[\"text\",\"%s\",%.3f,%.3f,%.3f,%.1f,%.1f,%.1f]", et, r, g, b,
-             size > 0 ? size : 14.0, x, y);
-    gui_record_op(win, buf);
+    char* et = json_escape_alloc(text);
+    if (et) {
+        size_t need = strlen(et) + 192;
+        char* buf = (char*)malloc(need);
+        if (buf) {
+            snprintf(buf, need, "[\"text\",\"%s\",%.3f,%.3f,%.3f,%.1f,%.1f,%.1f]",
+                     et, safe_json_num(r), safe_json_num(g), safe_json_num(b),
+                     safe_json_num(size > 0 ? size : 14.0),
+                     safe_json_num(x), safe_json_num(y));
+            gui_record_op(win, buf);
+            free(buf);
+        }
+        free(et);
+    }
 
     if (win->headless) return;
 
@@ -784,8 +829,10 @@ void gui_window_text(GuiWindow* win, const char* text, double r, double g, doubl
 void gui_window_rect(GuiWindow* win, double x, double y, double w, double h, double r, double g, double b) {
     if (!win) return;
 
-    char buf[128];
-    snprintf(buf, sizeof(buf), "[\"rect\",%.1f,%.1f,%.1f,%.1f,%.3f,%.3f,%.3f]", x, y, w, h, r, g, b);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "[\"rect\",%.1f,%.1f,%.1f,%.1f,%.3f,%.3f,%.3f]",
+             safe_json_num(x), safe_json_num(y), safe_json_num(w), safe_json_num(h),
+             safe_json_num(r), safe_json_num(g), safe_json_num(b));
     gui_record_op(win, buf);
 
     if (win->headless) return;
@@ -817,8 +864,10 @@ void gui_window_rect(GuiWindow* win, double x, double y, double w, double h, dou
 void gui_window_circle(GuiWindow* win, double x, double y, double radius, double r, double g, double b) {
     if (!win) return;
 
-    char buf[128];
-    snprintf(buf, sizeof(buf), "[\"circle\",%.1f,%.1f,%.1f,%.3f,%.3f,%.3f]", x, y, radius, r, g, b);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "[\"circle\",%.1f,%.1f,%.1f,%.3f,%.3f,%.3f]",
+             safe_json_num(x), safe_json_num(y), safe_json_num(radius),
+             safe_json_num(r), safe_json_num(g), safe_json_num(b));
     gui_record_op(win, buf);
 
     if (win->headless) return;
@@ -850,9 +899,11 @@ void gui_window_circle(GuiWindow* win, double x, double y, double radius, double
 void gui_window_line(GuiWindow* win, double x1, double y1, double x2, double y2, double r, double g, double b, double width) {
     if (!win) return;
 
-    char buf[160];
-    snprintf(buf, sizeof(buf), "[\"line\",%.1f,%.1f,%.1f,%.1f,%.3f,%.3f,%.3f,%.1f]", x1, y1, x2, y2, r, g, b,
-             width > 0 ? width : 1.0);
+    char buf[224];
+    snprintf(buf, sizeof(buf), "[\"line\",%.1f,%.1f,%.1f,%.1f,%.3f,%.3f,%.3f,%.1f]",
+             safe_json_num(x1), safe_json_num(y1), safe_json_num(x2), safe_json_num(y2),
+             safe_json_num(r), safe_json_num(g), safe_json_num(b),
+             safe_json_num(width > 0 ? width : 1.0));
     gui_record_op(win, buf);
 
     if (win->headless) return;
@@ -1063,14 +1114,22 @@ static Value native_win_sleep(Value self, size_t argc, Value* args, int line) {
     GuiWindow* win = (GuiWindow*)self.as.obj;
     int ms = 16;
     if (argc >= 1 && is_number(args[0])) {
-        ms = (int)as_number(args[0]);
+        double raw_ms = as_number(args[0]);
+        if (!isfinite(raw_ms) || raw_ms < 0.0) ms = 0;
+        else if (raw_ms > 86400000.0) ms = 86400000;
+        else ms = (int)raw_ms;
     }
     gui_window_update(win);
     if (win->headless) return self;
 #ifdef _WIN32
     Sleep((DWORD)ms);
 #else
-    usleep(ms * 1000);
+    if (ms > 0) {
+        struct timespec req;
+        req.tv_sec = ms / 1000;
+        req.tv_nsec = (long)(ms % 1000) * 1000000L;
+        nanosleep(&req, NULL);
+    }
 #endif
     gui_window_poll_events(win);
     return self;

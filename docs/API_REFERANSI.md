@@ -270,8 +270,8 @@ win = cicekli.window(genislik, yukseklik, [baslik]);
   Belirtilen konuma yazı yazar.
 - `win.update()` veya `win.show()`:
   Çizilen kareyi ekrana yansıtır (double buffer swap).
-- `win.sleep(saniye)`:
-  Pencere olaylarını dinlerken belirtilen saniye kadar bekler.
+- `win.sleep(milisaniye)`:
+  Pencere olaylarını dinlerken belirtilen milisaniye kadar bekler.
 - `win.is_open()`:
   Pencere açık mı kontrol eder (`true`/`false`).
 - `win.close()`:

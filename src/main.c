@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include "gc.h"
 #include "gui.h"
@@ -16,18 +17,37 @@ static char* read_file(const char* path) {
         return NULL;
     }
 
-    fseek(file, 0L, SEEK_END);
+    if (fseek(file, 0L, SEEK_END) != 0) {
+        fclose(file);
+        fprintf(stderr, "CicekliScript Hatası: '%s' dosyasında konumlandırma başarısız!\n", path);
+        return NULL;
+    }
     long size = ftell(file);
-    rewind(file);
+    if (size < 0 || (unsigned long)size >= (unsigned long)SIZE_MAX) {
+        fclose(file);
+        fprintf(stderr, "CicekliScript Hatası: '%s' dosya boyutu okunamadı!\n", path);
+        return NULL;
+    }
+    if (fseek(file, 0L, SEEK_SET) != 0) {
+        fclose(file);
+        fprintf(stderr, "CicekliScript Hatası: '%s' dosya başına dönülemedi!\n", path);
+        return NULL;
+    }
 
-    char* buffer = (char*)malloc(size + 1);
+    char* buffer = (char*)malloc((size_t)size + 1);
     if (!buffer) {
         fclose(file);
         fprintf(stderr, "CicekliScript Hatası: Bellek ayrılamadı!\n");
         return NULL;
     }
 
-    size_t read_bytes = fread(buffer, sizeof(char), size, file);
+    size_t read_bytes = fread(buffer, sizeof(char), (size_t)size, file);
+    if (ferror(file) || read_bytes != (size_t)size) {
+        free(buffer);
+        fclose(file);
+        fprintf(stderr, "CicekliScript Hatası: '%s' dosyası okunurken hata oluştu!\n", path);
+        return NULL;
+    }
     buffer[read_bytes] = '\0';
     fclose(file);
     return buffer;
@@ -99,14 +119,16 @@ static void run_repl(Environment* env) {
 
         for (size_t i = 0; total_input[i]; i++) {
             char c = total_input[i];
-            if ((c == '"' || c == '\'') && (i == 0 || total_input[i - 1] != '\\')) {
-                if (!in_str) {
-                    in_str = true;
-                    quote = c;
+            if (in_str) {
+                if (c == '\\' && total_input[i + 1] != '\0') {
+                    i++;
                 } else if (c == quote) {
                     in_str = false;
                 }
-            } else if (!in_str) {
+            } else if (c == '"' || c == '\'') {
+                in_str = true;
+                quote = c;
+            } else {
                 if (c == '{') braces++;
                 else if (c == '}') braces--;
                 else if (c == '[') brackets++;

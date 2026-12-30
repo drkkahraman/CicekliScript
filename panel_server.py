@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 import os
+import html as html_lib
 import json
 import re
+import shutil
 import subprocess
 import hashlib
 import secrets
 import base64
 import io
+import threading
+import time
 import zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
@@ -17,9 +21,15 @@ INC_DIR = os.path.join(BASE_DIR, "include")
 META_FILE = os.path.join(LIBS_DIR, "meta.json")
 USERS_FILE = os.path.join(BASE_DIR, "users.json")
 ADMIN_PASS = os.environ.get("CCL_ADMIN_PASS", "")
+PANEL_HOST = os.environ.get("CCL_PANEL_HOST", "127.0.0.1")
+PANEL_PORT = int(os.environ.get("CCL_PANEL_PORT", "8090"))
+MAX_BODY_BYTES = 20 * 1024 * 1024  # 20 MB
+TOKEN_TTL_SECONDS = 24 * 60 * 60   # 24 hours
+SAFE_BUNDLE_FILE_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$")
 os.makedirs(LIBS_DIR, exist_ok=True)
 
-TOKENS = {}  # token -> username
+STATE_LOCK = threading.RLock()
+TOKENS = {}  # token -> (username, expires_at)
 
 
 def load_json(path, default):
@@ -29,23 +39,60 @@ def load_json(path, default):
     return default
 
 
-def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def save_json(path, data, mode=None):
+    dir_name = os.path.dirname(path) or "."
+    tmp_path = os.path.join(dir_name, f".{os.path.basename(path)}.{secrets.token_hex(6)}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
-def hash_pw(pw, salt=None):
+def hash_pw(pw, salt=None, iterations=200000):
     if not salt:
-        salt = secrets.token_hex(8)
-    h = hashlib.sha256((salt + pw).encode("utf-8")).hexdigest()
-    return f"{salt}${h}"
+        salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt.encode("utf-8"), iterations)
+    return f"pbkdf2_sha256${iterations}${salt}${dk.hex()}"
 
 
 def verify_pw(pw, stored):
-    if "$" not in stored:
+    if not isinstance(stored, str):
         return False
-    salt, _ = stored.split("$", 1)
-    return hash_pw(pw, salt) == stored
+    parts = stored.split("$")
+    if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+        try:
+            iterations = int(parts[1])
+        except ValueError:
+            return False
+        if iterations <= 0:
+            return False
+        salt = parts[2]
+        expected = hash_pw(pw, salt, iterations)
+        return secrets.compare_digest(expected, stored)
+    if len(parts) == 2:
+        salt, digest = parts
+        legacy = f"{salt}${hashlib.sha256((salt + pw).encode('utf-8')).hexdigest()}"
+        return secrets.compare_digest(legacy, stored)
+    return False
+
+
+def json_for_script(value):
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -246,6 +293,9 @@ updateAuthUI();
 function openAuthModal() { document.getElementById("authBg").style.display = "flex"; }
 function closeAuthModal() { document.getElementById("authBg").style.display = "none"; }
 function logout() {
+  if (authToken) {
+    fetch("/api/auth/logout", { method: "POST", headers: { "Authorization": "Bearer " + authToken } }).catch(() => {});
+  }
   authToken = ""; authUsername = "";
   localStorage.removeItem("ccl_token"); localStorage.removeItem("ccl_user");
   updateAuthUI(); renderList();
@@ -292,7 +342,7 @@ function loadFromFile(e) {
   onFmtChange();
   const nameEl = document.getElementById("name");
   if (!nameEl.value.trim()) {
-    nameEl.value = file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_]/g, "_");
+    nameEl.value = file.name.replace(/\\.[^.]+$/, "").replace(/[^a-zA-Z0-9_]/g, "_");
   }
   const reader = new FileReader();
   reader.onload = ev => { document.getElementById("code").value = ev.target.result; };
@@ -306,7 +356,14 @@ function setFilter(f, btn) {
   renderList();
 }
 
-function esc(s) { return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 async function loadLibs() {
   const res = await fetch("/api/libs");
@@ -329,17 +386,17 @@ function renderList() {
     <div class="lib-item">
       <div class="lib-top">
         <div>
-          <a href="/lib/${esc(l.name)}" class="lib-name" style="text-decoration:none;">${esc(l.name)}</a>
+          <a href="/lib/${encodeURIComponent(l.name)}" class="lib-name" style="text-decoration:none;">${esc(l.name)}</a>
           <span class="author-tag">@${esc(l.author || "anonim")}</span>
         </div>
-        <span class="badge ${l.type}">${l.type === "so" ? "C (.so)" : l.type === "bundle" ? "Paket" : "CCL"}</span>
+        <span class="badge ${esc(l.type)}">${l.type === "so" ? "C (.so)" : l.type === "bundle" ? "Paket" : "CCL"}</span>
       </div>
       <div class="lib-desc">${esc(l.description || "Açıklama yok.")}</div>
       <div class="lib-actions">
-        <span class="cmd-box" onclick="copyCmd('comar install ${esc(l.name)}', this)" title="Kopyalamak için tıkla">comar install ${esc(l.name)}</span>
+        <span class="cmd-box" data-name="${esc(l.name)}" onclick="copyCmd('comar install ' + this.dataset.name, this)" title="Kopyalamak için tıkla">comar install ${esc(l.name)}</span>
         <div style="display:flex;gap:6px;">
-          ${authUsername && l.author === authUsername ? `<button class="btn-sm" onclick="editLib('${esc(l.name)}')">✏️ Güncelle</button>` : ""}
-          <button class="btn-sm" onclick="viewCode('${esc(l.name)}')">Kodu Gör</button>
+          ${authUsername && l.author === authUsername ? `<button class="btn-sm" data-name="${esc(l.name)}" onclick="editLib(this.dataset.name)">✏️ Güncelle</button>` : ""}
+          <button class="btn-sm" data-name="${esc(l.name)}" onclick="viewCode(this.dataset.name)">Kodu Gör</button>
         </div>
       </div>
     </div>
@@ -517,7 +574,14 @@ async function loadAdminLibs() {
   if (res.ok) renderLibs(await res.json());
 }
 
-function esc(s) { return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 function renderLibs(libs) {
   const pend = libs.filter(l => l.status === "pending");
@@ -527,10 +591,10 @@ function renderLibs(libs) {
   document.getElementById("pendingList").innerHTML = pend.length ? pend.map(l => `
     <div class="item">
       <div class="top">
-        <div><strong>${esc(l.name)}</strong> (@${esc(l.author)}) (${l.type}) <span class="badge pending">Onay Bekliyor</span></div>
+        <div><strong>${esc(l.name)}</strong> (@${esc(l.author)}) (${esc(l.type)}) <span class="badge pending">Onay Bekliyor</span></div>
         <div>
-          <button class="btn-ok" onclick="approveLib('${esc(l.name)}')">Onayla</button>
-          <button class="btn-del" onclick="delLib('${esc(l.name)}')">Reddet / Sil</button>
+          <button class="btn-ok" data-name="${esc(l.name)}" onclick="approveLib(this.dataset.name)">Onayla</button>
+          <button class="btn-del" data-name="${esc(l.name)}" onclick="delLib(this.dataset.name)">Reddet / Sil</button>
         </div>
       </div>
       <div style="color:var(--muted);font-size:13px;margin:6px 0;">${esc(l.description)}</div>
@@ -543,8 +607,8 @@ function renderLibs(libs) {
       <div class="top">
         <div><strong>${esc(l.name)}</strong> (@${esc(l.author)}) <span class="badge pending">Güncelleme Bekliyor</span></div>
         <div>
-          <button class="btn-ok" onclick="approveUpdate('${esc(l.name)}')">Güncellemeyi Onayla</button>
-          <button class="btn-del" onclick="rejectUpdate('${esc(l.name)}')">Reddet</button>
+          <button class="btn-ok" data-name="${esc(l.name)}" onclick="approveUpdate(this.dataset.name)">Güncellemeyi Onayla</button>
+          <button class="btn-del" data-name="${esc(l.name)}" onclick="rejectUpdate(this.dataset.name)">Reddet</button>
         </div>
       </div>
       <div style="color:var(--muted);font-size:13px;margin:6px 0;">Yeni Açıklama: ${esc(l.pending_update.description)}</div>
@@ -555,8 +619,8 @@ function renderLibs(libs) {
   document.getElementById("approvedList").innerHTML = appr.length ? appr.map(l => `
     <div class="item">
       <div class="top">
-        <div><strong>${esc(l.name)}</strong> (@${esc(l.author)}) (${l.type}) <span class="badge approved">Yayında</span></div>
-        <button class="btn-del" onclick="delLib('${esc(l.name)}')">Sil</button>
+        <div><strong>${esc(l.name)}</strong> (@${esc(l.author)}) (${esc(l.type)}) <span class="badge approved">Yayında</span></div>
+        <button class="btn-del" data-name="${esc(l.name)}" onclick="delLib(this.dataset.name)">Sil</button>
       </div>
       <div style="color:var(--muted);font-size:13px;margin-top:4px;">${esc(l.description)}</div>
     </div>
@@ -591,7 +655,6 @@ LIB_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>__NAME__ — Comar Kütüphanesi</title>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <style>
   :root { --bg: #090d16; --card: #161f30; --border: #263248; --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent2: #818cf8; --ok: #22c55e; }
   * { box-sizing: border-box; }
@@ -638,10 +701,18 @@ LIB_PAGE = """<!DOCTYPE html>
 const rawMd = __README_JSON__;
 const rawSrc = __CODE_JSON__;
 document.getElementById("src").textContent = rawSrc || "// Kod yok";
+const mdEl = document.getElementById("md");
 if (rawMd && rawMd.trim()) {
-  document.getElementById("md").innerHTML = typeof marked !== "undefined" ? marked.parse(rawMd) : "<pre>" + rawMd + "</pre>";
+  const pre = document.createElement("pre");
+  pre.style.whiteSpace = "pre-wrap";
+  pre.style.fontFamily = "inherit";
+  pre.textContent = rawMd;
+  mdEl.appendChild(pre);
 } else {
-  document.getElementById("md").innerHTML = "<p style='color:#94a3b8'>Bu kütüphane için README eklenmemiş.</p>";
+  const p = document.createElement("p");
+  p.style.color = "#94a3b8";
+  p.textContent = "Bu kütüphane için README eklenmemiş.";
+  mdEl.appendChild(p);
 }
 </script>
 </body>
@@ -649,10 +720,15 @@ if (rawMd && rawMd.trim()) {
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+
     def _send_json(self, code, obj):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
@@ -661,19 +737,66 @@ class Handler(BaseHTTPRequestHandler):
         b = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
 
     def _is_admin(self):
-        return bool(ADMIN_PASS) and self.headers.get("X-Admin-Pass") == ADMIN_PASS
+        provided = self.headers.get("X-Admin-Pass", "")
+        return bool(ADMIN_PASS) and bool(provided) and secrets.compare_digest(provided, ADMIN_PASS)
 
     def _get_user(self):
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             tok = auth[7:].strip()
-            return TOKENS.get(tok)
+            with STATE_LOCK:
+                entry = TOKENS.get(tok)
+                if not entry:
+                    return None
+                uname, expires_at = entry
+                if time.time() > expires_at:
+                    TOKENS.pop(tok, None)
+                    return None
+                return uname
         return None
+
+    def _read_json_body(self):
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
+        if length < 0:
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
+        if length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "Payload too large"})
+            return None
+        if length == 0:
+            return {}
+        try:
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "JSON object expected"})
+                return None
+            return body
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "Invalid JSON body"})
+            return None
+
+    def _read_lib_source(self, name, info):
+        ltype = info.get("type", "ccl")
+        if ltype == "bundle":
+            return "Paket dosyaları:\n" + "\n".join(" - " + fn for fn in info.get("files", []))
+        src_ext = ".c" if ltype == "so" else ".ccl"
+        src_path = os.path.join(LIBS_DIR, name + src_ext)
+        if os.path.exists(src_path):
+            with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        return ""
 
     def do_GET(self):
         p = urlparse(self.path).path
@@ -686,33 +809,27 @@ class Handler(BaseHTTPRequestHandler):
         m_lib = re.match(r"^/lib/([a-zA-Z0-9_]+)$", p)
         if m_lib:
             name = m_lib.group(1)
-            meta = load_json(META_FILE, {})
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
             if name not in meta or meta[name].get("status", "approved") != "approved":
                 self._send_json(404, {"error": "Not found"})
                 return
             info = meta[name]
             ltype = info.get("type", "ccl")
-            if ltype == "bundle":
-                code = "Paket dosyaları:\n" + "\n".join(" - " + fn for fn in info.get("files", []))
-            else:
-                src_ext = ".c" if ltype == "so" else ".ccl"
-                src_path = os.path.join(LIBS_DIR, name + src_ext)
-                code = ""
-                if os.path.exists(src_path):
-                    with open(src_path, "r", encoding="utf-8", errors="replace") as f:
-                        code = f.read()
+            code = self._read_lib_source(name, info)
             html = (
-                LIB_PAGE.replace("__NAME__", name)
-                .replace("__AUTHOR__", info.get("author", "anonim"))
-                .replace("__TYPE__", ltype)
-                .replace("__DESC__", info.get("description", ""))
-                .replace("__README_JSON__", json.dumps(info.get("readme", "")))
-                .replace("__CODE_JSON__", json.dumps(code))
+                LIB_PAGE.replace("__NAME__", html_lib.escape(name, quote=True))
+                .replace("__AUTHOR__", html_lib.escape(info.get("author", "anonim"), quote=True))
+                .replace("__TYPE__", html_lib.escape(ltype, quote=True))
+                .replace("__DESC__", html_lib.escape(info.get("description", ""), quote=True))
+                .replace("__README_JSON__", json_for_script(info.get("readme", "")))
+                .replace("__CODE_JSON__", json_for_script(code))
             )
             self._send_html(html)
             return
         if p == "/api/libs":
-            meta = load_json(META_FILE, {})
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
             out = [
                 {
                     "name": k,
@@ -728,33 +845,26 @@ class Handler(BaseHTTPRequestHandler):
         m_code = re.match(r"^/api/libs/([a-zA-Z0-9_]+)/code$", p)
         if m_code:
             name = m_code.group(1)
-            meta = load_json(META_FILE, {})
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
             if name not in meta or meta[name].get("status", "approved") != "approved":
                 self._send_json(404, {"error": "Not found"})
                 return
-            ltype = meta[name].get("type", "ccl")
-            src_ext = ".c" if ltype == "so" else ".ccl"
-            src_path = os.path.join(LIBS_DIR, name + src_ext)
-            code = ""
-            if os.path.exists(src_path):
-                with open(src_path, "r", encoding="utf-8", errors="replace") as f:
-                    code = f.read()
-            self._send_json(200, {"name": name, "type": ltype, "author": meta[name].get("author", "anonim"), "readme": meta[name].get("readme", ""), "code": code})
+            info = meta[name]
+            ltype = info.get("type", "ccl")
+            code = self._read_lib_source(name, info)
+            self._send_json(200, {"name": name, "type": ltype, "author": info.get("author", "anonim"), "readme": info.get("readme", ""), "code": code})
             return
         if p == "/api/admin/libs":
             if not self._is_admin():
                 self._send_json(401, {"error": "Unauthorized"})
                 return
-            meta = load_json(META_FILE, {})
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
             out = []
             for k, v in sorted(meta.items()):
                 ltype = v.get("type", "ccl")
-                src_ext = ".c" if ltype == "so" else ".ccl"
-                src_path = os.path.join(LIBS_DIR, k + src_ext)
-                code = ""
-                if os.path.exists(src_path):
-                    with open(src_path, "r", encoding="utf-8", errors="replace") as f:
-                        code = f.read()
+                code = self._read_lib_source(k, v)
                 out.append({
                     "name": k,
                     "type": ltype,
@@ -769,21 +879,24 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/libs/([a-zA-Z0-9_]+)/download$", p)
         if m:
             name = m.group(1)
-            meta = load_json(META_FILE, {})
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
             if name not in meta or meta[name].get("status", "approved") != "approved":
                 self._send_json(404, {"error": "Not found or not approved"})
                 return
             ltype = meta[name].get("type", "ccl")
             if ltype == "bundle":
-                bdir = os.path.join(LIBS_DIR, name)
-                if not os.path.isdir(bdir):
+                bdir = os.path.realpath(os.path.join(LIBS_DIR, name))
+                libs_real = os.path.realpath(LIBS_DIR)
+                if not bdir.startswith(libs_real + os.sep) or not os.path.isdir(bdir):
                     self._send_json(404, {"error": "Bundle missing"})
                     return
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
                     for fn in os.listdir(bdir):
-                        fp = os.path.join(bdir, fn)
-                        if os.path.isfile(fp):
+                        raw_fp = os.path.join(bdir, fn)
+                        fp = os.path.realpath(raw_fp)
+                        if fp.startswith(bdir + os.sep) and os.path.isfile(fp) and not os.path.islink(raw_fp):
                             zf.write(fp, fn)
                 data = buf.getvalue()
             else:
@@ -797,6 +910,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("X-Lib-Type", ltype)
+            self._send_security_headers()
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -805,29 +919,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-        body = json.loads(raw) if raw.strip() else {}
+        if p == "/api/auth/logout":
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                tok = auth[7:].strip()
+                with STATE_LOCK:
+                    TOKENS.pop(tok, None)
+            self._send_json(200, {"ok": True})
+            return
+
+        body = self._read_json_body()
+        if body is None:
+            return
 
         if p in ("/api/auth/register", "/api/auth/login"):
-            uname = body.get("username", "").strip()
-            pw = body.get("password", "")
+            uname = str(body.get("username", "")).strip()
+            pw = str(body.get("password", ""))
             if not re.match(r"^[a-zA-Z0-9_]{3,24}$", uname) or len(pw) < 3:
                 self._send_json(400, {"error": "Kullanıcı adı (3-24 harf/rakam) ve şifre (min 3) geçerli olmalı."})
                 return
-            users = load_json(USERS_FILE, {})
-            if p.endswith("/register"):
-                if uname in users:
-                    self._send_json(400, {"error": "Bu kullanıcı adı zaten alınmış."})
-                    return
-                users[uname] = hash_pw(pw)
-                save_json(USERS_FILE, users)
-            else:
-                if uname not in users or not verify_pw(pw, users[uname]):
-                    self._send_json(401, {"error": "Hatalı kullanıcı adı veya şifre."})
-                    return
-            tok = secrets.token_hex(24)
-            TOKENS[tok] = uname
+            with STATE_LOCK:
+                users = load_json(USERS_FILE, {})
+                if p.endswith("/register"):
+                    if uname in users:
+                        self._send_json(400, {"error": "Bu kullanıcı adı zaten alınmış."})
+                        return
+                    users[uname] = hash_pw(pw)
+                    save_json(USERS_FILE, users, mode=0o600)
+                else:
+                    if uname not in users or not verify_pw(pw, users[uname]):
+                        self._send_json(401, {"error": "Hatalı kullanıcı adı veya şifre."})
+                        return
+                tok = secrets.token_hex(24)
+                TOKENS[tok] = (uname, time.time() + TOKEN_TTL_SECONDS)
             self._send_json(200, {"token": tok, "username": uname})
             return
 
@@ -837,12 +961,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "Unauthorized"})
                 return
             name = m.group(1)
-            meta = load_json(META_FILE, {})
-            if name not in meta:
-                self._send_json(404, {"error": "Not found"})
-                return
-            meta[name]["status"] = "approved"
-            save_json(META_FILE, meta)
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
+                if name not in meta:
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                meta[name]["status"] = "approved"
+                save_json(META_FILE, meta)
             self._send_json(200, {"ok": True})
             return
 
@@ -852,29 +977,40 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "Unauthorized"})
                 return
             name = m_upd.group(1)
-            meta = load_json(META_FILE, {})
-            if name not in meta or not meta[name].get("pending_update"):
-                self._send_json(404, {"error": "Not found"})
-                return
-            upd = meta[name].pop("pending_update")
-            ltype = upd["type"]
-            meta[name]["type"] = ltype
-            meta[name]["description"] = upd["description"]
-            if "readme" in upd:
-                meta[name]["readme"] = upd["readme"]
-            if ltype == "so":
-                c_path = os.path.join(LIBS_DIR, name + ".c")
-                so_path = os.path.join(LIBS_DIR, name + ".so")
-                with open(c_path, "w", encoding="utf-8") as f:
-                    f.write(upd["code"])
-                pend_so = os.path.join(LIBS_DIR, name + "_pending.so")
-                if os.path.exists(pend_so):
-                    os.replace(pend_so, so_path)
-            else:
-                ccl_path = os.path.join(LIBS_DIR, name + ".ccl")
-                with open(ccl_path, "w", encoding="utf-8") as f:
-                    f.write(upd["code"])
-            save_json(META_FILE, meta)
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
+                if name not in meta or not meta[name].get("pending_update"):
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                upd = meta[name].pop("pending_update")
+                old_type = meta[name].get("type", "ccl")
+                ltype = upd["type"]
+                meta[name]["type"] = ltype
+                meta[name]["description"] = upd["description"]
+                if "readme" in upd:
+                    meta[name]["readme"] = upd["readme"]
+                if ltype == "so":
+                    c_path = os.path.join(LIBS_DIR, name + ".c")
+                    so_path = os.path.join(LIBS_DIR, name + ".so")
+                    with open(c_path, "w", encoding="utf-8") as f:
+                        f.write(upd["code"])
+                    pend_so = os.path.join(LIBS_DIR, name + "_pending.so")
+                    if os.path.exists(pend_so):
+                        os.replace(pend_so, so_path)
+                    if old_type == "ccl":
+                        old_ccl = os.path.join(LIBS_DIR, name + ".ccl")
+                        if os.path.exists(old_ccl):
+                            os.remove(old_ccl)
+                else:
+                    ccl_path = os.path.join(LIBS_DIR, name + ".ccl")
+                    with open(ccl_path, "w", encoding="utf-8") as f:
+                        f.write(upd["code"])
+                    if old_type == "so":
+                        for ext in (".c", ".so"):
+                            old_fp = os.path.join(LIBS_DIR, name + ext)
+                            if os.path.exists(old_fp):
+                                os.remove(old_fp)
+                save_json(META_FILE, meta)
             self._send_json(200, {"ok": True})
             return
 
@@ -884,13 +1020,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "Unauthorized"})
                 return
             name = m_rej.group(1)
-            meta = load_json(META_FILE, {})
-            if name in meta and "pending_update" in meta[name]:
-                meta[name].pop("pending_update", None)
-                save_json(META_FILE, meta)
-            pend_so = os.path.join(LIBS_DIR, name + "_pending.so")
-            if os.path.exists(pend_so):
-                os.remove(pend_so)
+            with STATE_LOCK:
+                meta = load_json(META_FILE, {})
+                if name in meta and "pending_update" in meta[name]:
+                    meta[name].pop("pending_update", None)
+                    save_json(META_FILE, meta)
+                pend_so = os.path.join(LIBS_DIR, name + "_pending.so")
+                if os.path.exists(pend_so):
+                    os.remove(pend_so)
             self._send_json(200, {"ok": True})
             return
 
@@ -903,79 +1040,134 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": "Giriş yapmalısınız!"})
             return
 
-        name = body.get("name", "").strip()
-        fmt = body.get("format", "ccl")
-        desc = body.get("description", "").strip()
-        readme = body.get("readme", "")
-        code = body.get("code", "")
+        name = str(body.get("name", "")).strip()
+        fmt = str(body.get("format", "ccl"))
+        desc = str(body.get("description", "")).strip()
+        readme = str(body.get("readme", ""))
+        code = str(body.get("code", ""))
         if not re.match(r"^[a-zA-Z0-9_]+$", name):
             self._send_json(400, {"error": "Geçersiz kütüphane adı!"})
             return
-
-        meta = load_json(META_FILE, {})
-        is_existing_approved = name in meta and meta[name].get("status", "approved") == "approved"
-        if is_existing_approved:
-            if meta[name].get("author") not in (None, "anonim", user):
-                self._send_json(403, {"error": "Bu kütüphane başka bir yapımcıya ait!"})
-                return
-            if fmt == "c":
-                pend_c = os.path.join(LIBS_DIR, name + "_pending.c")
-                pend_so = os.path.join(LIBS_DIR, name + "_pending.so")
-                with open(pend_c, "w", encoding="utf-8") as f:
-                    f.write(code)
-                proc = subprocess.run(["gcc", "-shared", "-fPIC", "-O2", f"-I{INC_DIR}", pend_c, "-o", pend_so, "-lm"], capture_output=True, text=True)
-                os.remove(pend_c)
-                if proc.returncode != 0:
-                    self._send_json(400, {"error": "GCC Derleme Hatası:\n" + proc.stderr})
-                    return
-                ltype = "so"
-            else:
-                ltype = "ccl"
-            meta[name]["pending_update"] = {"type": ltype, "description": desc, "readme": readme, "code": code}
-            save_json(META_FILE, meta)
-            self._send_json(200, {"message": f"{name} güncellemesi admin onayına gönderildi!"})
+        if fmt not in ("ccl", "c", "bundle"):
+            self._send_json(400, {"error": "Geçersiz format!"})
             return
 
-        if fmt == "bundle":
-            files = body.get("files", [])
-            if not files:
-                self._send_json(400, {"error": "Paket dosyaları boş!"})
+        with STATE_LOCK:
+            meta = load_json(META_FILE, {})
+            if name in meta and meta[name].get("author") != user:
+                self._send_json(403, {"error": "Bu kütüphane başka bir yapımcıya ait!"})
                 return
-            bdir = os.path.join(LIBS_DIR, name)
-            os.makedirs(bdir, exist_ok=True)
-            saved_names = []
-            c_files = []
-            for fobj in files:
-                fname = os.path.basename(fobj.get("name", ""))
-                if not fname:
-                    continue
-                raw_bytes = base64.b64decode(fobj.get("data_b64", ""))
-                fpath = os.path.join(bdir, fname)
-                with open(fpath, "wb") as f:
-                    f.write(raw_bytes)
-                saved_names.append(fname)
-                if fname.endswith(".c"):
-                    c_files.append(fpath)
-            if c_files:
-                so_out = os.path.join(bdir, name + ".so")
-                subprocess.run(["gcc", "-shared", "-fPIC", "-O2", f"-I{INC_DIR}"] + c_files + ["-o", so_out, "-lm"], capture_output=True, text=True)
-            meta[name] = {"type": "bundle", "description": desc, "readme": readme, "author": user, "status": "pending", "files": saved_names}
-        elif fmt == "c":
-            c_path = os.path.join(LIBS_DIR, name + ".c")
-            so_path = os.path.join(LIBS_DIR, name + ".so")
-            with open(c_path, "w", encoding="utf-8") as f:
-                f.write(code)
-            proc = subprocess.run(["gcc", "-shared", "-fPIC", "-O2", f"-I{INC_DIR}", c_path, "-o", so_path, "-lm"], capture_output=True, text=True)
-            if proc.returncode != 0:
-                self._send_json(400, {"error": "GCC Derleme Hatası:\n" + proc.stderr})
+
+            is_existing_approved = name in meta and meta[name].get("status", "approved") == "approved"
+            if is_existing_approved:
+                if fmt == "bundle":
+                    self._send_json(400, {"error": "Paket (bundle) güncellemesi desteklenmiyor."})
+                    return
+                if fmt == "c":
+                    pend_c = os.path.join(LIBS_DIR, name + "_pending.c")
+                    pend_so = os.path.join(LIBS_DIR, name + "_pending.so")
+                    try:
+                        with open(pend_c, "w", encoding="utf-8") as f:
+                            f.write(code)
+                        proc = subprocess.run(
+                            ["gcc", "-shared", "-fPIC", "-O2", f"-I{INC_DIR}", pend_c, "-o", pend_so, "-lm"],
+                            capture_output=True, text=True, timeout=15
+                        )
+                    except subprocess.TimeoutExpired:
+                        self._send_json(400, {"error": "GCC derleme zaman aşımına uğradı."})
+                        return
+                    finally:
+                        if os.path.exists(pend_c):
+                            os.remove(pend_c)
+                    if proc.returncode != 0:
+                        if os.path.exists(pend_so):
+                            os.remove(pend_so)
+                        self._send_json(400, {"error": "GCC Derleme Hatası:\n" + proc.stderr})
+                        return
+                    ltype = "so"
+                else:
+                    ltype = "ccl"
+                meta[name]["pending_update"] = {"type": ltype, "description": desc, "readme": readme, "code": code}
+                save_json(META_FILE, meta)
+                self._send_json(200, {"message": f"{name} güncellemesi admin onayına gönderildi!"})
                 return
-            meta[name] = {"type": "so", "description": desc, "readme": readme, "author": user, "status": "pending"}
-        else:
-            ccl_path = os.path.join(LIBS_DIR, name + ".ccl")
-            with open(ccl_path, "w", encoding="utf-8") as f:
-                f.write(code)
-            meta[name] = {"type": "ccl", "description": desc, "readme": readme, "author": user, "status": "pending"}
-        save_json(META_FILE, meta)
+
+            if fmt == "bundle":
+                files = body.get("files", [])
+                if not isinstance(files, list) or not files:
+                    self._send_json(400, {"error": "Paket dosyaları boş!"})
+                    return
+                validated = []
+                for fobj in files:
+                    if not isinstance(fobj, dict):
+                        self._send_json(400, {"error": "Geçersiz dosya nesnesi!"})
+                        return
+                    fname = str(fobj.get("name", ""))
+                    if not SAFE_BUNDLE_FILE_RE.match(fname) or ".." in fname:
+                        self._send_json(400, {"error": f"Geçersiz dosya adı: {fname}"})
+                        return
+                    try:
+                        raw_bytes = base64.b64decode(str(fobj.get("data_b64", "")), validate=True)
+                    except Exception:
+                        self._send_json(400, {"error": f"Geçersiz base64 verisi: {fname}"})
+                        return
+                    validated.append((fname, raw_bytes))
+                bdir = os.path.join(LIBS_DIR, name)
+                os.makedirs(bdir, exist_ok=True)
+                saved_names = []
+                c_files = []
+                for fname, raw_bytes in validated:
+                    fpath = os.path.join(bdir, fname)
+                    with open(fpath, "wb") as f:
+                        f.write(raw_bytes)
+                    saved_names.append(fname)
+                    if fname.endswith(".c"):
+                        c_files.append(fpath)
+                if c_files:
+                    so_out = os.path.join(bdir, name + ".so")
+                    try:
+                        proc = subprocess.run(
+                            ["gcc", "-shared", "-fPIC", "-O2", f"-I{INC_DIR}"] + c_files + ["-o", so_out, "-lm"],
+                            capture_output=True, text=True, timeout=15
+                        )
+                    except subprocess.TimeoutExpired:
+                        shutil.rmtree(bdir, ignore_errors=True)
+                        self._send_json(400, {"error": "GCC derleme zaman aşımına uğradı."})
+                        return
+                    if proc.returncode != 0:
+                        shutil.rmtree(bdir, ignore_errors=True)
+                        self._send_json(400, {"error": "GCC Derleme Hatası:\n" + proc.stderr})
+                        return
+                meta[name] = {"type": "bundle", "description": desc, "readme": readme, "author": user, "status": "pending", "files": saved_names}
+            elif fmt == "c":
+                c_path = os.path.join(LIBS_DIR, name + ".c")
+                so_path = os.path.join(LIBS_DIR, name + ".so")
+                with open(c_path, "w", encoding="utf-8") as f:
+                    f.write(code)
+                try:
+                    proc = subprocess.run(
+                        ["gcc", "-shared", "-fPIC", "-O2", f"-I{INC_DIR}", c_path, "-o", so_path, "-lm"],
+                        capture_output=True, text=True, timeout=15
+                    )
+                except subprocess.TimeoutExpired:
+                    for fp in (c_path, so_path):
+                        if os.path.exists(fp):
+                            os.remove(fp)
+                    self._send_json(400, {"error": "GCC derleme zaman aşımına uğradı."})
+                    return
+                if proc.returncode != 0:
+                    for fp in (c_path, so_path):
+                        if os.path.exists(fp):
+                            os.remove(fp)
+                    self._send_json(400, {"error": "GCC Derleme Hatası:\n" + proc.stderr})
+                    return
+                meta[name] = {"type": "so", "description": desc, "readme": readme, "author": user, "status": "pending"}
+            else:
+                ccl_path = os.path.join(LIBS_DIR, name + ".ccl")
+                with open(ccl_path, "w", encoding="utf-8") as f:
+                    f.write(code)
+                meta[name] = {"type": "ccl", "description": desc, "readme": readme, "author": user, "status": "pending"}
+            save_json(META_FILE, meta)
         self._send_json(200, {"message": f"{name} onaya gönderildi! Admin onayından sonra yayınlanacaktır."})
 
     def do_DELETE(self):
@@ -987,17 +1179,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found"})
             return
         name = m.group(1)
-        meta = load_json(META_FILE, {})
-        if name in meta:
-            del meta[name]
-            save_json(META_FILE, meta)
-        for ext in (".ccl", ".c", ".so", "_pending.so"):
-            fp = os.path.join(LIBS_DIR, name + ext)
-            if os.path.exists(fp):
-                os.remove(fp)
+        with STATE_LOCK:
+            meta = load_json(META_FILE, {})
+            if name in meta:
+                del meta[name]
+                save_json(META_FILE, meta)
+            for ext in (".ccl", ".c", ".so", "_pending.c", "_pending.so"):
+                fp = os.path.join(LIBS_DIR, name + ext)
+                if os.path.exists(fp):
+                    os.remove(fp)
+            bdir = os.path.join(LIBS_DIR, name)
+            if os.path.isdir(bdir):
+                shutil.rmtree(bdir, ignore_errors=True)
         self._send_json(200, {"ok": True})
 
 
 if __name__ == "__main__":
-    print("CCL Panel running on 0.0.0.0:8090")
-    ThreadingHTTPServer(("0.0.0.0", 8090), Handler).serve_forever()
+    print(f"CCL Panel running on {PANEL_HOST}:{PANEL_PORT}")
+    ThreadingHTTPServer((PANEL_HOST, PANEL_PORT), Handler).serve_forever()

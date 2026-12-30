@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import stat
+import subprocess
 import zipfile
 import shutil
 
@@ -72,7 +73,7 @@ def build_vsix():
         os.makedirs(os.path.join(BASE_DIR, "bin"), exist_ok=True)
         if os.path.exists(root_bin):
             shutil.copy2(root_bin, bin_path)
-            os.system(f"strip -s {bin_path}")
+            subprocess.run(["strip", "-s", bin_path], check=False)
         else:
             raise FileNotFoundError(f"Binary not found: {bin_path}")
     os.chmod(bin_path, 0o755)

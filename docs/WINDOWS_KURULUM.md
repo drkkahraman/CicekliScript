@@ -88,7 +88,7 @@ Windows üzerinde kod yazarken sözdizimi renklendirmesi ve çalıştırma buton
 4. Proje içindeki özel VS Code eklentisini kurmak için:
    - VS Code sol menüsündeki **Extensions** sekmesini açın.
    - Sağ üst köşedeki **`...` (üç nokta)** simgesine tıklayın ve **"Install from VSIX..."** seçeneğini seçin.
-   - Proje içindeki `vscode-extension/cicekliscript-1.0.0.vsix` dosyasını seçin.
+   - Proje içindeki `vscode-extension/cicekliscript-1.2.0.vsix` dosyasını seçin.
 
 Artık `.ccl` uzantılı dosyalarınızda tam sözdizimi renklendirmesi, dosya ikonları, snippet'lar ve sağ üstteki **Çalıştır (Play)** butonu aktif olacaktır.
 

@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
+#include <limits.h>
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
@@ -22,6 +24,70 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #endif
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+    bool failed;
+} StrBuf;
+
+static bool sb_reserve(StrBuf* sb, size_t extra) {
+    if (sb->failed) return false;
+    if (sb->len == SIZE_MAX || extra > SIZE_MAX - sb->len - 1) {
+        sb->failed = true;
+        return false;
+    }
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap) return true;
+    size_t new_cap = sb->cap ? sb->cap : 128;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2;
+    }
+    char* next = (char*)realloc(sb->data, new_cap);
+    if (!next) {
+        sb->failed = true;
+        return false;
+    }
+    sb->data = next;
+    sb->cap = new_cap;
+    return true;
+}
+
+static bool sb_append_n(StrBuf* sb, const char* s, size_t n) {
+    if (!s || n == 0) {
+        if (!sb->failed && !sb->data) {
+            if (!sb_reserve(sb, 0)) return false;
+            sb->data[0] = '\0';
+        }
+        return !sb->failed;
+    }
+    if (!sb_reserve(sb, n)) return false;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+    return true;
+}
+
+static bool sb_append(StrBuf* sb, const char* s) {
+    return sb_append_n(sb, s, s ? strlen(s) : 0);
+}
+
+static bool sb_append_char(StrBuf* sb, char c) {
+    return sb_append_n(sb, &c, 1);
+}
+
+static void sb_free(StrBuf* sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->failed = false;
+}
 
 static void runtime_error(int line, const char* format, ...) {
     char err_buf[1024];
@@ -43,20 +109,21 @@ static void runtime_error(int line, const char* format, ...) {
 static Value native_println(Value self, size_t arg_count, Value* args, int line) {
     (void)self; (void)line;
     if (debugger_is_dap()) {
-        char buf[2048] = "";
-        size_t bi = 0;
-        for (size_t i = 0; i < arg_count && bi + 256 < sizeof(buf); i++) {
+        StrBuf sb = {0};
+        sb_append_n(&sb, "", 0);
+        for (size_t i = 0; i < arg_count && !sb.failed; i++) {
             char* s = value_to_string(args[i]);
             if (s) {
-                bi += snprintf(buf + bi, sizeof(buf) - bi, "%s%s", s, (i + 1 < arg_count) ? " " : "");
+                sb_append(&sb, s);
+                if (i + 1 < arg_count) sb_append_char(&sb, ' ');
                 free(s);
             }
         }
-        if (bi + 2 < sizeof(buf)) {
-            buf[bi++] = '\n';
-            buf[bi] = '\0';
+        sb_append_char(&sb, '\n');
+        if (!sb.failed && sb.data) {
+            debugger_dap_output("stdout", sb.data);
         }
-        debugger_dap_output("stdout", buf);
+        sb_free(&sb);
         return make_null();
     }
     for (size_t i = 0; i < arg_count; i++) {
@@ -73,16 +140,20 @@ static Value native_println(Value self, size_t arg_count, Value* args, int line)
 static Value native_print(Value self, size_t arg_count, Value* args, int line) {
     (void)self; (void)line;
     if (debugger_is_dap()) {
-        char buf[2048] = "";
-        size_t bi = 0;
-        for (size_t i = 0; i < arg_count && bi + 256 < sizeof(buf); i++) {
+        StrBuf sb = {0};
+        sb_append_n(&sb, "", 0);
+        for (size_t i = 0; i < arg_count && !sb.failed; i++) {
             char* s = value_to_string(args[i]);
             if (s) {
-                bi += snprintf(buf + bi, sizeof(buf) - bi, "%s%s", s, (i + 1 < arg_count) ? " " : "");
+                sb_append(&sb, s);
+                if (i + 1 < arg_count) sb_append_char(&sb, ' ');
                 free(s);
             }
         }
-        debugger_dap_output("stdout", buf);
+        if (!sb.failed && sb.data) {
+            debugger_dap_output("stdout", sb.data);
+        }
+        sb_free(&sb);
         return make_null();
     }
     for (size_t i = 0; i < arg_count; i++) {
@@ -101,20 +172,30 @@ static Value native_input(Value self, size_t arg_count, Value* args, int line) {
         print_value(args[0]);
         fflush(stdout);
     }
-    char buffer[4096];
-    if (fgets(buffer, sizeof(buffer), stdin) != NULL) {
-        size_t len = strlen(buffer);
-        if (len > 0 && buffer[len - 1] == '\n') {
-            buffer[len - 1] = '\0';
-            len--;
+    StrBuf sb = {0};
+    sb_append_n(&sb, "", 0);
+    char chunk[1024];
+    bool got_any = false;
+    while (fgets(chunk, sizeof(chunk), stdin) != NULL) {
+        got_any = true;
+        size_t clen = strlen(chunk);
+        if (!sb_append_n(&sb, chunk, clen)) {
+            sb_free(&sb);
+            runtime_error(line, "input() için bellek ayrılamadı!");
+            return make_obj((Obj*)copy_string(""));
         }
-        if (len > 0 && buffer[len - 1] == '\r') {
-            buffer[len - 1] = '\0';
-            len--;
+        if (clen > 0 && chunk[clen - 1] == '\n') {
+            break;
         }
-        return make_obj((Obj*)copy_string(buffer));
     }
-    return make_obj((Obj*)copy_string(""));
+    if (!got_any || sb.failed) {
+        sb_free(&sb);
+        return make_obj((Obj*)copy_string(""));
+    }
+    while (sb.len > 0 && (sb.data[sb.len - 1] == '\n' || sb.data[sb.len - 1] == '\r')) {
+        sb.data[--sb.len] = '\0';
+    }
+    return make_obj((Obj*)take_string(sb.data, sb.len));
 }
 
 static Value native_len(Value self, size_t arg_count, Value* args, int line) {
@@ -172,6 +253,11 @@ static Value native_range(Value self, size_t arg_count, Value* args, int line) {
         }
     } else {
         runtime_error(line, "range() 1, 2 veya 3 argüman bekler!");
+        return make_null();
+    }
+
+    if (!isfinite(start) || !isfinite(end) || !isfinite(step)) {
+        runtime_error(line, "range() parametreleri sonlu sayılar olmalıdır!");
         return make_null();
     }
 
@@ -515,10 +601,17 @@ static Value native_sleep(Value self, size_t arg_count, Value* args, int line) {
         return make_null();
     }
     double seconds = as_number(args[0]);
+    if (!isfinite(seconds)) {
+        runtime_error(line, "sleep() sonlu bir sayı bekler!");
+        return make_null();
+    }
     if (seconds > 0) {
 #ifdef _WIN32
-        Sleep((DWORD)(seconds * 1000.0));
+        double ms = seconds * 1000.0;
+        if (ms > 4294967295.0) ms = 4294967295.0;
+        Sleep((DWORD)ms);
 #else
+        if (seconds > 86400.0 * 365.0) seconds = 86400.0 * 365.0;
         struct timespec req;
         req.tv_sec = (time_t)seconds;
         req.tv_nsec = (long)((seconds - (double)req.tv_sec) * 1e9);
@@ -736,13 +829,19 @@ static Value native_read_file(Value self, size_t argc, Value* args, int line) {
     FILE* f = fopen(path, "rb");
     if (!f) return make_null();
 
-    fseek(f, 0L, SEEK_END);
-    long size = ftell(f);
-    if (size < 0) {
+    if (fseek(f, 0L, SEEK_END) != 0) {
         fclose(f);
         return make_null();
     }
-    rewind(f);
+    long size = ftell(f);
+    if (size < 0 || (unsigned long)size >= (unsigned long)SIZE_MAX) {
+        fclose(f);
+        return make_null();
+    }
+    if (fseek(f, 0L, SEEK_SET) != 0) {
+        fclose(f);
+        return make_null();
+    }
 
     char* buffer = (char*)malloc((size_t)size + 1);
     if (!buffer) {
@@ -750,6 +849,11 @@ static Value native_read_file(Value self, size_t argc, Value* args, int line) {
         return make_null();
     }
     size_t read_bytes = fread(buffer, sizeof(char), (size_t)size, f);
+    if (ferror(f) || read_bytes != (size_t)size) {
+        free(buffer);
+        fclose(f);
+        return make_null();
+    }
     buffer[read_bytes] = '\0';
     fclose(f);
 
@@ -892,17 +996,53 @@ static Value native_join(Value self, size_t argc, Value* args, int line) {
 
     size_t dlen = strlen(delim);
     size_t total_len = 0;
-    char** parts = (char**)malloc(sizeof(char*) * list->count);
+    char** parts = (char**)calloc(list->count, sizeof(char*));
     size_t* lens = (size_t*)malloc(sizeof(size_t) * list->count);
+    if (!parts || !lens) {
+        free(parts);
+        free(lens);
+        runtime_error(line, "join() için bellek ayrılamadı!");
+        return make_null();
+    }
 
     for (size_t i = 0; i < list->count; i++) {
         parts[i] = value_to_string(list->items[i]);
+        if (!parts[i]) {
+            for (size_t j = 0; j < i; j++) free(parts[j]);
+            free(parts);
+            free(lens);
+            runtime_error(line, "join() için bellek ayrılamadı!");
+            return make_null();
+        }
         lens[i] = strlen(parts[i]);
+        if (lens[i] > SIZE_MAX - 1 - total_len) {
+            for (size_t j = 0; j <= i; j++) free(parts[j]);
+            free(parts);
+            free(lens);
+            runtime_error(line, "join() sonucu bellek boyut sınırını aşıyor!");
+            return make_null();
+        }
         total_len += lens[i];
-        if (i + 1 < list->count) total_len += dlen;
+        if (i + 1 < list->count) {
+            if (dlen > SIZE_MAX - 1 - total_len) {
+                for (size_t j = 0; j <= i; j++) free(parts[j]);
+                free(parts);
+                free(lens);
+                runtime_error(line, "join() sonucu bellek boyut sınırını aşıyor!");
+                return make_null();
+            }
+            total_len += dlen;
+        }
     }
 
     char* res = (char*)malloc(total_len + 1);
+    if (!res) {
+        for (size_t i = 0; i < list->count; i++) free(parts[i]);
+        free(parts);
+        free(lens);
+        runtime_error(line, "join() için bellek ayrılamadı!");
+        return make_null();
+    }
     char* cur = res;
     for (size_t i = 0; i < list->count; i++) {
         memcpy(cur, parts[i], lens[i]);
@@ -980,8 +1120,23 @@ static Value native_replace(Value self, size_t argc, Value* args, int line) {
         pos += old_len;
     }
 
-    size_t new_total_len = src->length + count * (new_len - old_len);
+    size_t new_total_len = src->length;
+    if (new_len >= old_len) {
+        size_t diff = new_len - old_len;
+        if (diff > 0 && count > (SIZE_MAX - 1 - src->length) / diff) {
+            runtime_error(line, "replace() sonucu bellek boyut sınırını aşıyor!");
+            return make_null();
+        }
+        new_total_len = src->length + count * diff;
+    } else {
+        size_t diff = old_len - new_len;
+        new_total_len = src->length - count * diff;
+    }
     char* result = (char*)malloc(new_total_len + 1);
+    if (!result) {
+        runtime_error(line, "replace() için bellek ayrılamadı!");
+        return make_null();
+    }
 
     const char* read_ptr = src->chars;
     char* write_ptr = result;
@@ -1163,16 +1318,31 @@ static Value native_slice(Value self, size_t argc, Value* args, int line) {
     return make_null();
 }
 
+static int value_sort_rank(Value v) {
+    if (is_null(v)) return 0;
+    if (is_bool(v)) return 1;
+    if (is_number(v)) return 2;
+    if (is_string(v)) return 3;
+    return 4;
+}
+
 static int compare_values(const void* a, const void* b) {
     Value va = *(const Value*)a;
     Value vb = *(const Value*)b;
-    if (is_number(va) && is_number(vb)) {
-        double diff = as_number(va) - as_number(vb);
-        if (diff < 0) return -1;
-        if (diff > 0) return 1;
-        return 0;
+    int ra = value_sort_rank(va);
+    int rb = value_sort_rank(vb);
+    if (ra != rb) return (ra > rb) - (ra < rb);
+    if (is_bool(va)) {
+        return (int)as_bool(va) - (int)as_bool(vb);
     }
-    if (is_string(va) && is_string(vb)) {
+    if (is_number(va)) {
+        double da = as_number(va);
+        double db = as_number(vb);
+        bool na = isnan(da), nb = isnan(db);
+        if (na || nb) return (int)na - (int)nb;
+        return (da > db) - (da < db);
+    }
+    if (is_string(va)) {
         return strcmp(as_string(va)->chars, as_string(vb)->chars);
     }
     return 0;
@@ -1328,7 +1498,12 @@ static NativeFn g_plugin_tramps[MAX_PLUGIN_FUNCS] = {
 };
 
 static void ccl_register_bridge(const char* name, CCLPluginFunc fn, int arity) {
-    if (!g_plugin_target_env || g_plugin_func_count >= MAX_PLUGIN_FUNCS) return;
+    if (!g_plugin_target_env) return;
+    if (g_plugin_func_count >= MAX_PLUGIN_FUNCS) {
+        fprintf(stderr, "CicekliScript Uyarı: Maksimum eklenti fonksiyonu sınırına (%d) ulaşıldı; '%s' kaydedilemedi.\n",
+                MAX_PLUGIN_FUNCS, name ? name : "<unnamed>");
+        return;
+    }
     size_t idx = g_plugin_func_count++;
     g_plugin_funcs[idx] = fn;
     define_native(g_plugin_target_env, NULL, name, g_plugin_tramps[idx], arity);
@@ -1342,23 +1517,29 @@ static int file_exists_readable(const char* p) {
 }
 
 static int resolve_lib_path(const char* path, char* out, size_t out_sz) {
-    if (file_exists_readable(path)) { snprintf(out, out_sz, "%s", path); return 1; }
-    char base[256];
-    snprintf(base, sizeof(base), "%s", path);
-    size_t blen = strlen(base);
+    if (!path || !out || out_sz == 0) return 0;
+    if (file_exists_readable(path)) {
+        int n = snprintf(out, out_sz, "%s", path);
+        if (n < 0 || (size_t)n >= out_sz) return 0;
+        return 1;
+    }
+    char base[512];
+    int bn = snprintf(base, sizeof(base), "%s", path);
+    if (bn < 0 || (size_t)bn >= sizeof(base)) return 0;
+    size_t blen = (size_t)bn;
     if (blen > 4 && strcmp(base + blen - 4, ".ccl") == 0) base[blen - 4] = '\0';
 
     const char* home = getenv("HOME");
     if (!home) home = getenv("USERPROFILE");
     const char* exts[] = {".ccl", ".so", ".ms"};
     for (int e = 0; e < 3; e++) {
-        snprintf(out, out_sz, "%s%s", base, exts[e]);
-        if (file_exists_readable(out)) return 1;
-        snprintf(out, out_sz, "libs/%s%s", base, exts[e]);
-        if (file_exists_readable(out)) return 1;
+        int n = snprintf(out, out_sz, "%s%s", base, exts[e]);
+        if (n >= 0 && (size_t)n < out_sz && file_exists_readable(out)) return 1;
+        n = snprintf(out, out_sz, "libs/%s%s", base, exts[e]);
+        if (n >= 0 && (size_t)n < out_sz && file_exists_readable(out)) return 1;
         if (home) {
-            snprintf(out, out_sz, "%s/.cicekliscript/libs/%s%s", home, base, exts[e]);
-            if (file_exists_readable(out)) return 1;
+            n = snprintf(out, out_sz, "%s/.cicekliscript/libs/%s%s", home, base, exts[e]);
+            if (n >= 0 && (size_t)n < out_sz && file_exists_readable(out)) return 1;
         }
     }
     return 0;
@@ -1444,7 +1625,9 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
             return make_bool(false);
         }
         typedef void (*InitFn)(CCLRegisterFn);
-        InitFn init_fn = (InitFn)dlsym(handle, "ccl_init");
+        InitFn init_fn = NULL;
+        void* sym = dlsym(handle, "ccl_init");
+        memcpy(&init_fn, &sym, sizeof(init_fn));
         if (!init_fn) {
             dlclose(handle);
             runtime_error(line, "import: '%s' içinde 'ccl_init' bulunamadı!", resolved);
@@ -1468,15 +1651,25 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
         g_importing_depth--;
         return make_bool(false);
     }
-    fseek(f, 0L, SEEK_END);
+    if (fseek(f, 0L, SEEK_END) != 0) {
+        fclose(f);
+        runtime_error(line, "import: '%s' dosyasında konumlandırma hatası!", resolved);
+        g_importing_depth--;
+        return make_bool(false);
+    }
     long size = ftell(f);
-    if (size < 0) {
+    if (size < 0 || (unsigned long)size >= (unsigned long)SIZE_MAX) {
         fclose(f);
         runtime_error(line, "import: '%s' dosya boyutu okunamadı!", resolved);
         g_importing_depth--;
         return make_bool(false);
     }
-    rewind(f);
+    if (fseek(f, 0L, SEEK_SET) != 0) {
+        fclose(f);
+        runtime_error(line, "import: '%s' dosya başına dönülemedi!", resolved);
+        g_importing_depth--;
+        return make_bool(false);
+    }
 
     char* buffer = (char*)malloc((size_t)size + 1);
     if (!buffer) {
@@ -1486,8 +1679,35 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
         return make_bool(false);
     }
     size_t read_bytes = fread(buffer, sizeof(char), (size_t)size, f);
+    if (ferror(f) || read_bytes != (size_t)size) {
+        free(buffer);
+        fclose(f);
+        runtime_error(line, "import: '%s' dosyası okunurken hata oluştu!", resolved);
+        g_importing_depth--;
+        return make_bool(false);
+    }
     buffer[read_bytes] = '\0';
     fclose(f);
+
+    /* Extract module name from path (e.g. "r.ccl" -> "r") */
+    const char* slash_fwd = strrchr(resolved, '/');
+    const char* slash_bwd = strrchr(resolved, '\\');
+    const char* slash = (slash_fwd && slash_bwd) ? (slash_fwd > slash_bwd ? slash_fwd : slash_bwd) : (slash_fwd ? slash_fwd : slash_bwd);
+    const char* base = slash ? slash + 1 : resolved;
+    const char* dot = strrchr(base, '.');
+    size_t base_name_len = dot ? (size_t)(dot - base) : strlen(base);
+    char mod_name[128];
+    int mn = -1;
+    if (base_name_len <= (size_t)INT_MAX) {
+        mn = snprintf(mod_name, sizeof(mod_name), "%.*s", (int)base_name_len, base);
+    }
+    if (mn < 0 || (size_t)mn >= sizeof(mod_name)) {
+        free(buffer);
+        runtime_error(line, "import: modül adı çok uzun (maksimum %zu karakter): '%s'",
+                      sizeof(mod_name) - 1, base);
+        g_importing_depth--;
+        return make_bool(false);
+    }
 
     Parser parser;
     parser_init(&parser, buffer);
@@ -1505,16 +1725,6 @@ static Value native_import(Value self, size_t argc, Value* args, int line) {
     Environment* mod_env = new_environment(env_to_use);
     gc_push_root(make_obj((Obj*)mod_env));
     EvalResult res = eval_statements(stmts, count, mod_env);
-
-    /* Extract module name from path (e.g. "r.ccl" -> "r") */
-    const char* slash_fwd = strrchr(resolved, '/');
-    const char* slash_bwd = strrchr(resolved, '\\');
-    const char* slash = (slash_fwd && slash_bwd) ? (slash_fwd > slash_bwd ? slash_fwd : slash_bwd) : (slash_fwd ? slash_fwd : slash_bwd);
-    const char* base = slash ? slash + 1 : resolved;
-    char mod_name[128];
-    snprintf(mod_name, sizeof(mod_name), "%s", base);
-    char* dot = strrchr(mod_name, '.');
-    if (dot) *dot = '\0';
 
     ObjMap* mod_map = new_map();
     gc_push_root(make_obj((Obj*)mod_map));
@@ -1721,9 +1931,30 @@ static Value apply_compound_assign(TokenType op, Value current, Value val, int l
         if (is_string(current) || is_string(val)) {
             char* sl = value_to_string(current);
             char* sr = value_to_string(val);
+            if (!sl || !sr) {
+                free(sl);
+                free(sr);
+                runtime_error(line, "Metin birleştirme için bellek ayrılamadı!");
+                *had_error = true;
+                return make_null();
+            }
             size_t len_l = strlen(sl);
             size_t len_r = strlen(sr);
+            if (len_l > SIZE_MAX - 1 - len_r) {
+                free(sl);
+                free(sr);
+                runtime_error(line, "Metin birleştirme sonucu boyut sınırını aşıyor!");
+                *had_error = true;
+                return make_null();
+            }
             char* res = (char*)malloc(len_l + len_r + 1);
+            if (!res) {
+                free(sl);
+                free(sr);
+                runtime_error(line, "Metin birleştirme için bellek ayrılamadı!");
+                *had_error = true;
+                return make_null();
+            }
             memcpy(res, sl, len_l);
             memcpy(res + len_l, sr, len_r);
             res[len_l + len_r] = '\0';
@@ -1807,9 +2038,30 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
                     if (is_string(left) || is_string(right)) {
                         char* sl = value_to_string(left);
                         char* sr = value_to_string(right);
+                        if (!sl || !sr) {
+                            free(sl);
+                            free(sr);
+                            runtime_error(expr->line, "Metin birleştirme için bellek ayrılamadı!");
+                            *had_error = true;
+                            return make_null();
+                        }
                         size_t len_l = strlen(sl);
                         size_t len_r = strlen(sr);
+                        if (len_l > SIZE_MAX - 1 - len_r) {
+                            free(sl);
+                            free(sr);
+                            runtime_error(expr->line, "Metin birleştirme sonucu boyut sınırını aşıyor!");
+                            *had_error = true;
+                            return make_null();
+                        }
                         char* res = (char*)malloc(len_l + len_r + 1);
+                        if (!res) {
+                            free(sl);
+                            free(sr);
+                            runtime_error(expr->line, "Metin birleştirme için bellek ayrılamadı!");
+                            *had_error = true;
+                            return make_null();
+                        }
                         memcpy(res, sl, len_l);
                         memcpy(res + len_l, sr, len_r);
                         res[len_l + len_r] = '\0';
@@ -1868,14 +2120,41 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
                     // String repeat: "abc" * 3
                     if (is_string(left) && is_number(right)) {
                         ObjString* s = as_string(left);
-                        int times = (int)as_number(right);
-                        if (times <= 0) return make_obj((Obj*)copy_string(""));
-                        char* res = (char*)malloc(s->length * times + 1);
-                        for (int i = 0; i < times; i++) {
+                        double raw_times = as_number(right);
+                        if (!isfinite(raw_times)) {
+                            runtime_error(expr->line, "Metin tekrar sayısı sonlu bir sayı olmalıdır!");
+                            *had_error = true;
+                            return make_null();
+                        }
+                        if (raw_times <= 0.0 || s->length == 0) {
+                            return make_obj((Obj*)copy_string(""));
+                        }
+                        if (raw_times >= (double)(SIZE_MAX / 2 + 1)) {
+                            runtime_error(expr->line, "Metin tekrar sayısı çok büyük (bellek taşması)!");
+                            *had_error = true;
+                            return make_null();
+                        }
+                        size_t times = (size_t)raw_times;
+                        if (times == 0) {
+                            return make_obj((Obj*)copy_string(""));
+                        }
+                        if (s->length > (SIZE_MAX - 1) / times) {
+                            runtime_error(expr->line, "Metin tekrar sonucu boyut sınırını aşıyor!");
+                            *had_error = true;
+                            return make_null();
+                        }
+                        size_t total_len = s->length * times;
+                        char* res = (char*)malloc(total_len + 1);
+                        if (!res) {
+                            runtime_error(expr->line, "Metin tekrarı için bellek ayrılamadı!");
+                            *had_error = true;
+                            return make_null();
+                        }
+                        for (size_t i = 0; i < times; i++) {
                             memcpy(res + i * s->length, s->chars, s->length);
                         }
-                        res[s->length * times] = '\0';
-                        return make_obj((Obj*)take_string(res, s->length * times));
+                        res[total_len] = '\0';
+                        return make_obj((Obj*)take_string(res, total_len));
                     }
                     break;
                 case TOKEN_SLASH:
@@ -1953,6 +2232,12 @@ Value eval_expression(Expr* expr, Environment* env, bool* had_error) {
 
             size_t argc = expr->as.call.arg_count;
             Value* args = (Value*)malloc(sizeof(Value) * (argc > 0 ? argc : 1));
+            if (!args) {
+                gc_pop_roots(1);
+                runtime_error(expr->line, "Fonksiyon çağrısı için bellek ayrılamadı!");
+                *had_error = true;
+                return make_null();
+            }
 
             for (size_t i = 0; i < argc; i++) {
                 args[i] = eval_expression(expr->as.call.args[i], env, had_error);

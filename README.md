@@ -108,7 +108,7 @@ Verify installation:
 ```bash
 ccl --version
 ```
-The output should be: "CicekliScript v1.0.0"
+The output should be: "CicekliScript v1.2.0"
 
 ---
 
@@ -148,7 +148,7 @@ ccl
 ```
 ```text
 ╔═══════════════════════════════════════════════════╗
-║          CicekliScript v1.6.0 REPL                ║
+║          CicekliScript v1.2.0 REPL                ║
 ║  Python simplicity + C power + Mandatory ';'      ║
 ║  To exit: exit(); or cicekli.exit();              ║
 ╚═══════════════════════════════════════════════════╝
@@ -388,7 +388,10 @@ if (cicekli.cuda.is_available()) {
     cicekli.println("✓ Free VRAM :", mem.free_mb, "MB / Total:", mem.total_mb, "MB");
 };
 
-device = cicekli.cuda.is_available() ? "cuda" : "cpu";
+device = "cpu";
+if (cicekli.cuda.is_available()) {
+    device = "cuda";
+};
 
 // Create 2x2 tensors
 A = cicekli.tensor([
@@ -459,7 +462,7 @@ The official **CicekliScript Extension** is published on the [Visual Studio Mark
    Install directly with one click from [marketplace.visualstudio.com/items?itemName=dorukkdev.cicekliscript](https://marketplace.visualstudio.com/items?itemName=dorukkdev.cicekliscript).
 3. **Via VSIX File:**
    ```bash
-   code --install-extension vscode-extension/cicekliscript-1.6.0.vsix
+   code --install-extension vscode-extension/cicekliscript-1.2.0.vsix
    ```
 
 ---

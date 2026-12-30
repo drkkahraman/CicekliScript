@@ -1,4 +1,5 @@
 const vscode = require('vscode');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -8,6 +9,8 @@ let runStatusBarItem;
 let debugStatusBarItem;
 let extensionContext = null;
 let guiWebviewPanel = null;
+let activeGuiProc = null;
+let activeGuiTimer = null;
 
 /**
  * CicekliScript çalıştırılabilir dosyasını (binary) çözümler:
@@ -105,25 +108,52 @@ function getTerminal() {
     return term;
 }
 
+function escapeHtml(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function jsonForScript(value) {
+    return JSON.stringify(value == null ? null : value)
+        .replace(/&/g, '\\u0026')
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
+function quotePosixArg(arg) {
+    return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
+function quotePowerShellArg(arg) {
+    return `'${String(arg).replace(/'/g, "''")}'`;
+}
+
+function quoteCmdArg(arg) {
+    return `"${String(arg).replace(/"/g, '""').replace(/%/g, '%%')}"`;
+}
+
 /**
  * Windows (PowerShell / CMD) ve Unix için komut dizesini hazırlar.
  * Windows PowerShell'de tırnak içine alınmış yolların doğrudan çalışabilmesi için
- * '& "path\to\exe" "arg"' sözdizimi zorunludur.
+ * '& '\''path\to\exe'\'' '\''arg'\''' sözdizimi kullanılır.
  */
 function formatRunCommand(exe, args = []) {
     const isWin = process.platform === 'win32';
-    const argsStr = args.map(a => `"${a}"`).join(' ');
-
     if (isWin) {
         const shell = (vscode.env.shell || '').toLowerCase();
         const isCmd = shell.endsWith('cmd.exe');
         if (isCmd) {
-            return `"${exe}" ${argsStr}`.trim();
+            return [quoteCmdArg(exe), ...args.map(quoteCmdArg)].join(' ');
         }
-        // PowerShell veya varsayılan Windows terminali
-        return `& "${exe}" ${argsStr}`.trim();
+        return `& ${[quotePowerShellArg(exe), ...args.map(quotePowerShellArg)].join(' ')}`;
     }
-    return `"${exe}" ${argsStr}`.trim();
+    return [quotePosixArg(exe), ...args.map(quotePosixArg)].join(' ');
 }
 
 /**
@@ -162,9 +192,8 @@ async function installToSystem() {
             for (const sym of symlinks) {
                 const symPath = path.join(targetDir, sym);
                 try {
-                    if (fs.existsSync(symPath) || fs.lstatSync(symPath).isSymbolicLink()) {
-                        fs.unlinkSync(symPath);
-                    }
+                    fs.lstatSync(symPath);
+                    fs.unlinkSync(symPath);
                 } catch (e) {}
                 try {
                     fs.symlinkSync(targetBin, symPath);
@@ -316,7 +345,19 @@ async function runSelection() {
     const term = getTerminal();
     term.show(true);
 
-    // Kodu tek satırda -c ile çalıştır
+    // Çok satırlı veya Windows/özel karakterli seçimleri geçici dosyadan çalıştır
+    if (process.platform === 'win32' || /[\r\n]/.test(text)) {
+        const tmpFile = path.join(os.tmpdir(), 'cicekliscript_selection.ccl');
+        try {
+            fs.writeFileSync(tmpFile, text, 'utf8');
+            term.sendText(formatRunCommand(exe, [tmpFile]));
+        } catch (err) {
+            vscode.window.showErrorMessage(`CicekliScript: Seçili kod çalıştırılamadı: ${err.message}`);
+        }
+        return;
+    }
+
+    // Tek satırlı POSIX kodu güvenli tırnaklama ile -c üzerinden çalıştır
     term.sendText(formatRunCommand(exe, ['-c', text]));
 }
 
@@ -325,6 +366,19 @@ function openRepl() {
     const term = getTerminal();
     term.show(true);
     term.sendText(formatRunCommand(exe, []));
+}
+
+function stopActiveGuiProc() {
+    if (activeGuiTimer) {
+        clearTimeout(activeGuiTimer);
+        activeGuiTimer = null;
+    }
+    if (activeGuiProc) {
+        try {
+            activeGuiProc.kill();
+        } catch (e) {}
+        activeGuiProc = null;
+    }
 }
 
 async function runGuiPreview(uri) {
@@ -349,6 +403,8 @@ async function runGuiPreview(uri) {
         return;
     }
 
+    stopActiveGuiProc();
+
     if (!guiWebviewPanel) {
         guiWebviewPanel = vscode.window.createWebviewPanel(
             'cicekliscriptGui',
@@ -360,6 +416,7 @@ async function runGuiPreview(uri) {
             }
         );
         guiWebviewPanel.onDidDispose(() => {
+            stopActiveGuiProc();
             guiWebviewPanel = null;
         });
     } else {
@@ -372,6 +429,14 @@ async function runGuiPreview(uri) {
     const proc = spawn(exe, [filePath], {
         env: { ...process.env, CICEKLI_GUI_HEADLESS: '1' }
     });
+    activeGuiProc = proc;
+    let timedOut = false;
+    activeGuiTimer = setTimeout(() => {
+        if (activeGuiProc === proc) {
+            timedOut = true;
+            try { proc.kill(); } catch (e) {}
+        }
+    }, 15000);
 
     let stdout = '';
     let stderr = '';
@@ -380,6 +445,15 @@ async function runGuiPreview(uri) {
     proc.stderr.on('data', (d) => { stderr += d.toString(); });
 
     proc.on('close', (code) => {
+        if (activeGuiProc !== proc) return;
+        activeGuiProc = null;
+        if (activeGuiTimer) {
+            clearTimeout(activeGuiTimer);
+            activeGuiTimer = null;
+        }
+        if (timedOut) {
+            stderr += (stderr ? '\n' : '') + 'GUI önizleme zaman aşımına uğradı (15 sn).';
+        }
         let guiData = null;
         const re = /(?:CICEKLI_GUI|METE_GUI)\s+(\{.*\})/g;
         let match;
@@ -397,6 +471,12 @@ async function runGuiPreview(uri) {
     });
 
     proc.on('error', (err) => {
+        if (activeGuiProc !== proc) return;
+        activeGuiProc = null;
+        if (activeGuiTimer) {
+            clearTimeout(activeGuiTimer);
+            activeGuiTimer = null;
+        }
         if (guiWebviewPanel) {
             guiWebviewPanel.webview.html = getErrorWebviewHtml(path.basename(filePath), err.message);
         }
@@ -404,11 +484,16 @@ async function runGuiPreview(uri) {
 }
 
 function getGuiWebviewHtml(fileName, guiData, stdout, stderr, exitCode) {
-    const dataJson = JSON.stringify(guiData || null);
+    const nonce = crypto.randomBytes(16).toString('base64');
+    const dataJson = jsonForScript(guiData || null);
+    const safeFileName = escapeHtml(fileName);
+    const safeExitCode = escapeHtml(exitCode == null ? '' : String(exitCode));
+    const safeOutput = escapeHtml(stdout || stderr ? (stdout + (stderr ? '\nHata:\n' + stderr : '')) : '(Standart çıktı yok)');
     return `<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <style>
   body {
     background: var(--vscode-editor-background, #1e1e1e);
@@ -506,70 +591,85 @@ function getGuiWebviewHtml(fileName, guiData, stdout, stderr, exitCode) {
   <div class="header">
     <div class="title">
       <span>📐 CicekliScript GUI Önizleme</span>
-      <span class="tag">${fileName}</span>
+      <span class="tag">${safeFileName}</span>
     </div>
-    <div style="font-size: 12px; color: #888;">Çıkış Kodu: ${exitCode}</div>
+    <div style="font-size: 12px; color: #888;">Çıkış Kodu: ${safeExitCode}</div>
   </div>
 
   <div id="guiContainer"></div>
 
   <div>
     <div class="term-title">Çıktı &amp; Loglar</div>
-    <div class="terminal-box">${stdout || stderr ? (stdout + (stderr ? '\nHata:\n' + stderr : '')) : '(Standart çıktı yok)'}</div>
+    <div class="terminal-box">${safeOutput}</div>
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const data = ${dataJson};
     const container = document.getElementById('guiContainer');
 
     function rgbStr(f) {
-      const c = (v) => Math.max(0, Math.min(255, Math.round(v * 255)));
+      const c = (v) => Math.max(0, Math.min(255, Math.round((Number(v) || 0) * 255)));
       return 'rgb(' + c(f[0]) + ',' + c(f[1]) + ',' + c(f[2]) + ')';
     }
 
-    if (data && data.w && data.h) {
+    const w = data ? Number(data.w) : 0;
+    const h = data ? Number(data.h) : 0;
+    if (data && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
       const card = document.createElement('div');
       card.className = 'canvas-card';
 
       const bar = document.createElement('div');
       bar.className = 'window-bar';
-      bar.innerHTML = '<div class="window-dots"><span class="dot dot-red"></span><span class="dot dot-yellow"></span><span class="dot dot-green"></span></div><span style="margin-left: 6px;">' + (data.title || 'CicekliScript Penceresi') + ' (' + data.w + 'x' + data.h + ')</span>';
+      const dots = document.createElement('div');
+      dots.className = 'window-dots';
+      ['dot-red', 'dot-yellow', 'dot-green'].forEach(cls => {
+        const s = document.createElement('span');
+        s.className = 'dot ' + cls;
+        dots.appendChild(s);
+      });
+      const titleSpan = document.createElement('span');
+      titleSpan.style.marginLeft = '6px';
+      titleSpan.textContent = (data.title || 'CicekliScript Penceresi') + ' (' + w + 'x' + h + ')';
+      bar.appendChild(dots);
+      bar.appendChild(titleSpan);
       card.appendChild(bar);
 
       const canvas = document.createElement('canvas');
-      canvas.width = data.w;
-      canvas.height = data.h;
+      canvas.width = Math.round(w);
+      canvas.height = Math.round(h);
       card.appendChild(canvas);
       container.appendChild(card);
 
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, data.w, data.h);
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      (data.ops || []).forEach(op => {
+      (Array.isArray(data.ops) ? data.ops : []).forEach(op => {
+        if (!Array.isArray(op)) return;
         const type = op[0];
         if (type === 'color') {
           ctx.fillStyle = rgbStr(op.slice(1, 4));
-          ctx.fillRect(0, 0, data.w, data.h);
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
         } else if (type === 'rect') {
           ctx.fillStyle = rgbStr(op.slice(5, 8));
-          ctx.fillRect(op[1], op[2], op[3], op[4]);
+          ctx.fillRect(Number(op[1]) || 0, Number(op[2]) || 0, Number(op[3]) || 0, Number(op[4]) || 0);
         } else if (type === 'circle') {
           ctx.fillStyle = rgbStr(op.slice(4, 7));
           ctx.beginPath();
-          ctx.arc(op[1], op[2], Math.max(0, op[3]), 0, 2 * Math.PI);
+          ctx.arc(Number(op[1]) || 0, Number(op[2]) || 0, Math.max(0, Number(op[3]) || 0), 0, 2 * Math.PI);
           ctx.fill();
         } else if (type === 'line') {
           ctx.strokeStyle = rgbStr(op.slice(5, 8));
-          ctx.lineWidth = op[8] || 1;
+          ctx.lineWidth = Number(op[8]) || 1;
           ctx.beginPath();
-          ctx.moveTo(op[1], op[2]);
-          ctx.lineTo(op[3], op[4]);
+          ctx.moveTo(Number(op[1]) || 0, Number(op[2]) || 0);
+          ctx.lineTo(Number(op[3]) || 0, Number(op[4]) || 0);
           ctx.stroke();
         } else if (type === 'text') {
+          const sz = Math.max(1, Math.min(256, Number(op[5]) || 14));
           ctx.fillStyle = rgbStr(op.slice(2, 5));
-          ctx.font = 'bold ' + (op[5] || 14) + 'px Sans, Arial, sans-serif';
-          ctx.fillText(op[1], op[6], op[7] + (op[5] || 14));
+          ctx.font = 'bold ' + sz + 'px Sans, Arial, sans-serif';
+          ctx.fillText(String(op[1] == null ? '' : op[1]), Number(op[6]) || 0, (Number(op[7]) || 0) + sz);
         }
       });
     } else {
@@ -581,16 +681,16 @@ function getGuiWebviewHtml(fileName, guiData, stdout, stderr, exitCode) {
 }
 
 function getLoadingWebviewHtml(fileName) {
-    return `<!DOCTYPE html><html><body style="background:#1e1e1e;color:#ccc;font-family:sans-serif;padding:24px;"><h3>⏳ "${fileName}" çalıştırılıyor ve grafikler çiziliyor...</h3></body></html>`;
+    return `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';"></head><body style="background:#1e1e1e;color:#ccc;font-family:sans-serif;padding:24px;"><h3>⏳ "${escapeHtml(fileName)}" çalıştırılıyor ve grafikler çiziliyor...</h3></body></html>`;
 }
 
 function getErrorWebviewHtml(fileName, err) {
-    return `<!DOCTYPE html><html><body style="background:#1e1e1e;color:#ff5f56;font-family:sans-serif;padding:24px;"><h3>❌ Hata: ${fileName}</h3><pre>${err}</pre></body></html>`;
+    return `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';"></head><body style="background:#1e1e1e;color:#ff5f56;font-family:sans-serif;padding:24px;"><h3>❌ Hata: ${escapeHtml(fileName)}</h3><pre>${escapeHtml(err)}</pre></body></html>`;
 }
 
 function updateStatusBarItem() {
     const editor = vscode.window.activeTextEditor;
-    if (editor && (editor.document.languageId === 'cicekliscript' || editor.document.languageId === 'metescript' || editor.document.fileName.endsWith('.ccl') || editor.document.fileName.endsWith('.cicekli') || editor.document.fileName.endsWith('.ms'))) {
+    if (editor && (editor.document.languageId === 'cicekliscript' || editor.document.languageId === 'metescript' || editor.document.fileName.endsWith('.ccl') || editor.document.fileName.endsWith('.cicekli') || editor.document.fileName.endsWith('.ms') || editor.document.fileName.endsWith('.metescript'))) {
         runStatusBarItem.show();
         debugStatusBarItem.show();
     } else {
@@ -691,6 +791,7 @@ function activate(context) {
 }
 
 function deactivate() {
+    stopActiveGuiProc();
     if (runStatusBarItem) {
         runStatusBarItem.dispose();
     }

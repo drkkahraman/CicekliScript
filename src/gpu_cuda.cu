@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <math.h>
 
 #define TILE_DIM 16
@@ -144,6 +145,10 @@ void gpu_cuda_memory_info(size_t* free_bytes, size_t* total_bytes) {
 }
 
 float* gpu_cuda_alloc(size_t elements) {
+    if (elements == 0 || elements > SIZE_MAX / sizeof(float)) {
+        fprintf(stderr, "CUDA allocation size overflow or zero\n");
+        return NULL;
+    }
     float* d_ptr = NULL;
     cudaError_t err = cudaMalloc((void**)&d_ptr, elements * sizeof(float));
     if (err != cudaSuccess) {
@@ -223,14 +228,30 @@ void gpu_cuda_sigmoid(const float* A, float* C, int n) {
 float gpu_cuda_sum(const float* A, int n) {
     if (!A || n <= 0) return 0.0f;
     int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (grid <= 0) return 0.0f;
     float* d_partials = NULL;
-    cudaMalloc((void**)&d_partials, grid * sizeof(float));
+    if (cudaMalloc((void**)&d_partials, (size_t)grid * sizeof(float)) != cudaSuccess || !d_partials) {
+        fprintf(stderr, "CUDA sum reduction allocation failed\n");
+        return 0.0f;
+    }
 
     k_sum_reduction<<<grid, BLOCK_SIZE>>>(A, d_partials, n);
+    if (cudaGetLastError() != cudaSuccess) {
+        cudaFree(d_partials);
+        return 0.0f;
+    }
 
-    float* h_partials = (float*)malloc(grid * sizeof(float));
-    cudaMemcpy(h_partials, d_partials, grid * sizeof(float), cudaMemcpyDeviceToHost);
+    float* h_partials = (float*)malloc((size_t)grid * sizeof(float));
+    if (!h_partials) {
+        cudaFree(d_partials);
+        return 0.0f;
+    }
+    cudaError_t copy_err = cudaMemcpy(h_partials, d_partials, (size_t)grid * sizeof(float), cudaMemcpyDeviceToHost);
     cudaFree(d_partials);
+    if (copy_err != cudaSuccess) {
+        free(h_partials);
+        return 0.0f;
+    }
 
     float total = 0.0f;
     for (int i = 0; i < grid; i++) {

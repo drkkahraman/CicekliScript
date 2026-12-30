@@ -3,6 +3,7 @@
 #include "tensor.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 
@@ -160,10 +161,13 @@ bool map_get(ObjMap* map, const char* key, Value* out) {
 ObjFunction* new_function(const char* name, char** params, size_t arity, struct Stmt* body, Environment* closure) {
     ObjFunction* fn = (ObjFunction*)gc_allocate(sizeof(ObjFunction), OBJ_FUNCTION);
     fn->name = name ? strdup(name) : NULL;
+    if (name && !fn->name) exit(1);
     fn->arity = arity;
     fn->params = (char**)malloc(sizeof(char*) * (arity > 0 ? arity : 1));
+    if (!fn->params) exit(1);
     for (size_t i = 0; i < arity; i++) {
         fn->params[i] = strdup(params[i]);
+        if (!fn->params[i]) exit(1);
     }
     fn->body = body;
     fn->closure = closure;
@@ -270,31 +274,52 @@ static char* value_to_string_depth(Value v, int depth) {
                     ObjList* list = as_list(v);
                     size_t cap = 64;
                     char* out = (char*)malloc(cap);
-                    strcpy(out, "[");
+                    if (!out) return strdup("[<oom>]");
+                    out[0] = '[';
+                    out[1] = '\0';
                     size_t len = 1;
                     for (size_t i = 0; i < list->count; i++) {
                         char* s = value_to_string_depth(list->items[i], depth + 1);
+                        if (!s) {
+                            free(out);
+                            return strdup("[<oom>]");
+                        }
                         size_t slen = strlen(s);
-                        if (len + slen + 6 >= cap) {
-                            cap = (len + slen + 6) * 2;
-                            out = (char*)realloc(out, cap);
+                        size_t extra = (i > 0 ? 2 : 0) + (is_string(list->items[i]) ? 2 : 0) + 2;
+                        if (slen > SIZE_MAX - extra || len > SIZE_MAX - extra - slen) {
+                            free(s);
+                            free(out);
+                            return strdup("[<overflow>]");
+                        }
+                        size_t needed = len + slen + extra;
+                        if (needed > cap) {
+                            size_t next_cap = needed > SIZE_MAX / 2 ? needed : needed * 2;
+                            char* next = (char*)realloc(out, next_cap);
+                            if (!next) {
+                                free(s);
+                                free(out);
+                                return strdup("[<oom>]");
+                            }
+                            out = next;
+                            cap = next_cap;
                         }
                         if (i > 0) {
-                            strcat(out, ", ");
+                            memcpy(out + len, ", ", 2);
                             len += 2;
                         }
                         if (is_string(list->items[i])) {
-                            strcat(out, "\"");
-                            strcat(out, s);
-                            strcat(out, "\"");
-                            len += slen + 2;
+                            out[len++] = '"';
+                            memcpy(out + len, s, slen);
+                            len += slen;
+                            out[len++] = '"';
                         } else {
-                            strcat(out, s);
+                            memcpy(out + len, s, slen);
                             len += slen;
                         }
                         free(s);
                     }
-                    strcat(out, "]");
+                    out[len++] = ']';
+                    out[len] = '\0';
                     return out;
                 }
                 case OBJ_MAP: {
@@ -302,37 +327,59 @@ static char* value_to_string_depth(Value v, int depth) {
                     ObjMap* map = as_map(v);
                     size_t cap = 64;
                     char* out = (char*)malloc(cap);
-                    strcpy(out, "{");
+                    if (!out) return strdup("{<oom>}");
+                    out[0] = '{';
+                    out[1] = '\0';
                     size_t len = 1;
                     for (size_t i = 0; i < map->count; i++) {
                         char* val_str = value_to_string_depth(map->entries[i].value, depth + 1);
+                        if (!val_str) {
+                            free(out);
+                            return strdup("{<oom>}");
+                        }
                         size_t klen = strlen(map->entries[i].key);
                         size_t vlen = strlen(val_str);
-                        size_t needed = len + klen + vlen + 10;
-                        if (needed >= cap) {
-                            cap = needed * 2;
-                            out = (char*)realloc(out, cap);
+                        size_t extra = (i > 0 ? 2 : 0) + 4 + (is_string(map->entries[i].value) ? 2 : 0) + 2;
+                        if (klen > SIZE_MAX - extra || vlen > SIZE_MAX - extra - klen ||
+                            len > SIZE_MAX - extra - klen - vlen) {
+                            free(val_str);
+                            free(out);
+                            return strdup("{<overflow>}");
+                        }
+                        size_t needed = len + klen + vlen + extra;
+                        if (needed > cap) {
+                            size_t next_cap = needed > SIZE_MAX / 2 ? needed : needed * 2;
+                            char* next = (char*)realloc(out, next_cap);
+                            if (!next) {
+                                free(val_str);
+                                free(out);
+                                return strdup("{<oom>}");
+                            }
+                            out = next;
+                            cap = next_cap;
                         }
                         if (i > 0) {
-                            strcat(out, ", ");
+                            memcpy(out + len, ", ", 2);
                             len += 2;
                         }
-                        strcat(out, "\"");
-                        strcat(out, map->entries[i].key);
-                        strcat(out, "\": ");
-                        len += klen + 4;
+                        out[len++] = '"';
+                        memcpy(out + len, map->entries[i].key, klen);
+                        len += klen;
+                        memcpy(out + len, "\": ", 3);
+                        len += 3;
                         if (is_string(map->entries[i].value)) {
-                            strcat(out, "\"");
-                            strcat(out, val_str);
-                            strcat(out, "\"");
-                            len += vlen + 2;
+                            out[len++] = '"';
+                            memcpy(out + len, val_str, vlen);
+                            len += vlen;
+                            out[len++] = '"';
                         } else {
-                            strcat(out, val_str);
+                            memcpy(out + len, val_str, vlen);
                             len += vlen;
                         }
                         free(val_str);
                     }
-                    strcat(out, "}");
+                    out[len++] = '}';
+                    out[len] = '\0';
                     return out;
                 }
                 case OBJ_FUNCTION: {

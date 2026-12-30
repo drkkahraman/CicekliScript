@@ -2,6 +2,7 @@
 import codecs
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,14 @@ if not os.path.isfile(BIN_PATH):
     if os.path.isfile(fallback_bin):
         BIN_PATH = fallback_bin
 
+SERVER_HOST = os.environ.get("CCL_SERVER_HOST", "127.0.0.1")
+MAX_BODY_BYTES = 128 * 1024  # 128 KB
+MAX_INPUT_BYTES = 64 * 1024  # 64 KB
+LOCAL_ORIGIN_RE = re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
+EXTRA_ALLOWED_ORIGINS = {
+    o.strip() for o in os.environ.get("CCL_CORS_ORIGINS", "https://drkkahraman.github.io").split(",") if o.strip()
+}
+
 # --- Etkileşimli oturum yönetimi -----------------------------------------
 SESSIONS = {}
 SESSION_LOCK = threading.Lock()
@@ -32,55 +41,81 @@ class CicekliScriptHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=DOCS_DIR, **kwargs)
 
+    def _allowed_origin(self):
+        origin = self.headers.get("Origin", "")
+        if not origin:
+            return None
+        if origin in EXTRA_ALLOWED_ORIGINS or LOCAL_ORIGIN_RE.match(origin):
+            return origin
+        return None
+
+    def _send_cors_headers(self):
+        allowed = self._allowed_origin()
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
+
+    def _read_json_body(self):
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"error": "Geçersiz Content-Length başlığı."})
+            return None
+        if content_length < 0:
+            self._send_json(400, {"error": "Geçersiz Content-Length başlığı."})
+            return None
+        if content_length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "İstek boyutu çok büyük (maksimum 128KB)."})
+            return None
+        post_data = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        try:
+            data = json.loads(post_data.decode("utf-8"))
+            if not isinstance(data, dict):
+                self._send_json(400, {"error": "JSON nesnesi bekleniyor."})
+                return None
+            return data
+        except Exception as e:
+            self._send_json(400, {"error": f"Geçersiz JSON: {str(e)}"})
+            return None
+
     def do_OPTIONS(self):
         self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
     def _send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        self.wfile.write(body)
 
     def do_POST(self):
         if self.path == "/api/run":
-            content_length = int(self.headers.get("Content-Length", 0))
-            post_data = self.rfile.read(content_length)
-            try:
-                data = json.loads(post_data.decode("utf-8"))
-                code = data.get("code", "")
-                user_stdin = data.get("stdin", "")
-            except Exception as e:
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": f"Geçersiz JSON: {str(e)}"}).encode("utf-8"))
+            data = self._read_json_body()
+            if data is None:
                 return
+            code = str(data.get("code", ""))
+            user_stdin = str(data.get("stdin", ""))
 
             if not code.strip():
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(json.dumps({
+                self._send_json(200, {
                     "stdout": "",
                     "stderr": "Uyarı: Çalıştırılacak kod boş!",
                     "exit_code": 0,
                     "execution_time_ms": 0
-                }).encode("utf-8"))
+                })
                 return
 
             if len(code) > 65536:
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Kod boyutu çok büyük (maksimum 64KB)"}).encode("utf-8"))
+                self._send_json(400, {"error": "Kod boyutu çok büyük (maksimum 64KB)"})
+                return
+
+            if len(user_stdin) > MAX_INPUT_BYTES:
+                self._send_json(400, {"error": "Girdi boyutu çok büyük (maksimum 64KB)"})
                 return
 
             start_time = time.time()
@@ -122,32 +157,24 @@ class CicekliScriptHandler(SimpleHTTPRequestHandler):
                     "execution_time_ms": exec_time_ms
                 }
             finally:
-                if temp_filename and os.path.exists(temp_filename):
-                    try:
-                        os.remove(temp_filename)
-                    except OSError:
-                        pass
+                _remove_tmpfile(temp_filename)
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+            self._send_json(200, resp)
         elif self.path == "/api/interactive/start":
-            content_length = int(self.headers.get("Content-Length", 0))
-            try:
-                data = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                code = data.get("code", "")
-                initial_stdin = data.get("stdin", "") or ""
-            except Exception as e:
-                self._send_json(400, {"error": f"Geçersiz JSON: {str(e)}"})
+            data = self._read_json_body()
+            if data is None:
                 return
+            code = str(data.get("code", ""))
+            initial_stdin = str(data.get("stdin", "") or "")
 
             if not code.strip():
                 self._send_json(400, {"error": "Kod boş olamaz."})
                 return
             if len(code) > 65536:
                 self._send_json(400, {"error": "Kod boyutu çok büyük (maksimum 64KB)"})
+                return
+            if len(initial_stdin) > MAX_INPUT_BYTES:
+                self._send_json(400, {"error": "Girdi boyutu çok büyük (maksimum 64KB)"})
                 return
 
             try:
@@ -159,24 +186,27 @@ class CicekliScriptHandler(SimpleHTTPRequestHandler):
 
         elif self.path.startswith("/api/interactive/") and self.path.endswith("/input"):
             sid = self.path[len("/api/interactive/"):-len("/input")]
-            try:
-                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
-                user_input = data.get("input", "")
-            except Exception:
-                user_input = ""
+            data = self._read_json_body()
+            if data is None:
+                return
+            user_input = str(data.get("input", ""))
+            if len(user_input) > MAX_INPUT_BYTES:
+                self._send_json(400, {"error": "Girdi boyutu çok büyük (maksimum 64KB)"})
+                return
 
             with SESSION_LOCK:
                 session = SESSIONS.get(sid)
-            if not session or session["proc"].poll() is not None:
-                self._send_json(404, {"error": "Oturum bulunamadı veya sona erdi."})
-                return
-            try:
-                session["proc"].stdin.write(user_input.encode("utf-8"))
-                session["proc"].stdin.flush()
-                session["last_activity"] = time.time()
-                self._send_json(200, {"ok": True})
-            except (BrokenPipeError, OSError):
-                self._send_json(410, {"error": "Süreç girdi kabul etmiyor (sonlanmış olabilir)."})
+                if not session or session["proc"].poll() is not None:
+                    self._send_json(404, {"error": "Oturum bulunamadı veya sona erdi."})
+                    return
+                try:
+                    session["proc"].stdin.write(user_input.encode("utf-8"))
+                    session["proc"].stdin.flush()
+                    session["last_activity"] = time.time()
+                except (BrokenPipeError, OSError, ValueError):
+                    self._send_json(410, {"error": "Süreç girdi kabul etmiyor (sonlanmış olabilir)."})
+                    return
+            self._send_json(200, {"ok": True})
         elif self.path.startswith("/api/interactive/") and self.path.endswith("/stop"):
             sid = self.path[len("/api/interactive/"):-len("/stop")]
             with SESSION_LOCK:
@@ -190,35 +220,37 @@ class CicekliScriptHandler(SimpleHTTPRequestHandler):
             sid = self.path[len("/api/interactive/"):-len("/poll")]
             with SESSION_LOCK:
                 session = SESSIONS.get(sid)
-            if not session:
-                self._send_json(404, {"error": "Oturum bulunamadı."})
-                return
+                if not session:
+                    self._send_json(404, {"error": "Oturum bulunamadı."})
+                    return
 
-            proc = session["proc"]
-            new_stdout = ""
-            new_stderr = ""
-            if not session["stdout_state"]["eof"]:
-                new_stdout = _drain_pipe(proc, proc.stdout, session["stdout_state"])
-            if not session["stderr_state"]["eof"]:
-                new_stderr = _drain_pipe(proc, proc.stderr, session["stderr_state"])
+                proc = session["proc"]
+                new_stdout = ""
+                new_stderr = ""
+                if not session["stdout_state"]["eof"]:
+                    new_stdout = _drain_pipe(proc, proc.stdout, session["stdout_state"])
+                if not session["stderr_state"]["eof"]:
+                    new_stderr = _drain_pipe(proc, proc.stderr, session["stderr_state"])
 
-            rc = proc.poll()
-            if rc is not None and session["ended_at"] is None:
-                session["ended_at"] = time.time()
+                rc = proc.poll()
+                if rc is not None and session["ended_at"] is None:
+                    session["ended_at"] = time.time()
 
-            self._send_json(200, {
-                "stdout": new_stdout,
-                "stderr": new_stderr,
-                "running": rc is None,
-                "exit_code": rc,
-                "killed": session["killed"],
-                "kill_reason": session["kill_reason"],
-            })
+                payload = {
+                    "stdout": new_stdout,
+                    "stderr": new_stderr,
+                    "running": rc is None,
+                    "exit_code": rc,
+                    "killed": session["killed"],
+                    "kill_reason": session["kill_reason"],
+                }
+            self._send_json(200, payload)
         else:
             super().do_GET()
 
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_cors_headers()
         super().end_headers()
 
 def _child_env():
@@ -304,23 +336,48 @@ def _session_reaper():
                         proc.wait(timeout=3)
                     except Exception:
                         pass
+                    for f in (proc.stdout, proc.stderr, proc.stdin):
+                        try:
+                            f.close()
+                        except Exception:
+                            pass
+                    s["stdout_state"]["eof"] = True
+                    s["stderr_state"]["eof"] = True
                     _remove_tmpfile(s.get("tmpfile"))
 
 
 def _spawn_interactive(code, initial_stdin=""):
-    tf = tempfile.NamedTemporaryFile("w", suffix=".ccl", delete=False)
-    tf.write(code)
-    tf.close()
-    proc = subprocess.Popen(
-        [BIN_PATH, tf.name],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_child_env(),
-    )
-
-    os.set_blocking(proc.stdout.fileno(), False)
-    os.set_blocking(proc.stderr.fileno(), False)
+    if not os.path.isfile(BIN_PATH):
+        raise FileNotFoundError(f"CicekliScript binary not found: {BIN_PATH}")
+    tf_name = ""
+    proc = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".ccl", delete=False) as tf:
+            tf_name = tf.name
+            tf.write(code)
+        proc = subprocess.Popen(
+            [BIN_PATH, tf_name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_child_env(),
+        )
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            for f in (proc.stdout, proc.stderr, proc.stdin):
+                try:
+                    f.close()
+                except Exception:
+                    pass
+        _remove_tmpfile(tf_name)
+        raise
 
     session = {
         "proc": proc,
@@ -329,7 +386,7 @@ def _spawn_interactive(code, initial_stdin=""):
         "ended_at": None,
         "killed": False,
         "kill_reason": "",
-        "tmpfile": tf.name,
+        "tmpfile": tf_name,
         "stdout_state": {"decoder": codecs.getincrementaldecoder("utf-8")(errors="replace"), "eof": False},
         "stderr_state": {"decoder": codecs.getincrementaldecoder("utf-8")(errors="replace"), "eof": False},
     }
@@ -354,8 +411,8 @@ def _spawn_interactive(code, initial_stdin=""):
 def _serve_port(port):
     try:
         ThreadingHTTPServer.allow_reuse_address = True
-        server = ThreadingHTTPServer(("0.0.0.0", port), CicekliScriptHandler)
-        print(f"CicekliScript Dokümantasyon & Online Compiler sunucusu çalışıyor: http://0.0.0.0:{port}")
+        server = ThreadingHTTPServer((SERVER_HOST, port), CicekliScriptHandler)
+        print(f"CicekliScript Dokümantasyon & Online Compiler sunucusu çalışıyor: http://{SERVER_HOST}:{port}")
         server.serve_forever()
     except Exception as e:
         print(f"Port {port} üzerinde sunucu başlatılamadı: {e}", file=sys.stderr)
@@ -375,5 +432,11 @@ def run(port=6000):
     _serve_port(port)
 
 if __name__ == "__main__":
-    p = int(sys.argv[1]) if len(sys.argv) > 1 else 6000
+    try:
+        p = int(sys.argv[1]) if len(sys.argv) > 1 else 6000
+        if not (1 <= p <= 65535):
+            raise ValueError("port out of range")
+    except ValueError:
+        print("Kullanım: python3 server.py [1-65535]", file=sys.stderr)
+        sys.exit(1)
     run(p)
